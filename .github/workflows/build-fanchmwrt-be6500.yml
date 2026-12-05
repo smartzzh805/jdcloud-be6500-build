@@ -124,9 +124,16 @@ jobs:
           CONFIG_TARGET_DEVICE_qualcommbe_ipq53xx_DEVICE_jdcloud_re-cs-06=y
           EOF
           make defconfig
+          # defconfig may fall back to the default device in the merged ipq53xx
+          # tree; clear every selected device, then force RE-CS-06 explicitly.
+          for dev in $(grep '^CONFIG_TARGET_DEVICE_qualcommbe_ipq53xx_DEVICE_.*=y' .config | cut -d= -f1); do
+            sed -i "s/^${dev}=y/# ${dev} is not set/" .config
+          done
+          sed -i 's/^# CONFIG_TARGET_DEVICE_qualcommbe_ipq53xx_DEVICE_jdcloud_re-cs-06 is not set/CONFIG_TARGET_DEVICE_qualcommbe_ipq53xx_DEVICE_jdcloud_re-cs-06=y/' .config
+          yes '' | make oldconfig
           echo "==== selected target/device ===="
           grep -iE 'qualcommbe|ipq53xx|jdcloud|re.cs.06' .config | head -30
-          grep -q 'DEVICE_jdcloud_re-cs-06=y' .config || { echo "ERROR: device not selected"; exit 1; }
+          grep -q '^CONFIG_TARGET_DEVICE_qualcommbe_ipq53xx_DEVICE_jdcloud_re-cs-06=y' .config || { echo "ERROR: device not selected"; exit 1; }
 
       - name: Download sources
         run: |
