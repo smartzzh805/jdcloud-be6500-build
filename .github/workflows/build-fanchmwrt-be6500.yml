@@ -150,7 +150,13 @@ jobs:
       - name: Compile firmware
         run: |
           cd src
-          make -j$(nproc) || make -j1 V=s
+          # Ported kernel patches introduce NEW Kconfig symbols (e.g.
+          # NET_DSA_TAG_RTL9303_8021AD) that are absent from config-6.18.
+          # Kernel syncconfig then stops to ask, and CI stdin is non-interactive
+          # -> "syncconfig Error 1". Feed empty answers to accept defaults.
+          # This only answers kernel-level prompts; the OpenWrt device choice
+          # was already fixed by defconfig in the Configure step above.
+          yes '' | make -j$(nproc) || yes '' | make -j1 V=s
 
       - name: Collect artifacts
         run: |
