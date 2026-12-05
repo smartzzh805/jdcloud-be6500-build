@@ -117,13 +117,17 @@ jobs:
           echo "==== ported device profile ===="
           grep -n -A9 'define Device/jdcloud_re-cs-06' src/target/linux/qualcommbe/image/ipq53xx.mk
 
-          # 6. Pre-declare a known NEW symbol introduced by the ported Realtek
+          # 6. Pre-declare known NEW symbols introduced by the ported Realtek
           # DSA patches, so kernel syncconfig does not stop to ask in CI.
-          for cfg in src/target/linux/generic/config-6.18 \
-                     src/target/linux/qualcommbe/ipq53xx/config-6.18; do
-            if [ -f "$cfg" ] && ! grep -q 'NET_DSA_TAG_RTL9303_8021AD' "$cfg"; then
-              echo '# CONFIG_NET_DSA_TAG_RTL9303_8021AD is not set' >> "$cfg"
-            fi
+          # This is only a first line of defence; the Prepare step below
+          # auto-completes ALL missing symbols from the generated kernel config.
+          for sym in NET_DSA_TAG_RTL9303_8021AD NET_DSA_TAG_RTL837X_8021AD; do
+            for cfg in src/target/linux/generic/config-6.18 \
+                       src/target/linux/qualcommbe/ipq53xx/config-6.18; do
+              if [ -f "$cfg" ] && ! grep -q "$sym" "$cfg"; then
+                echo "# CONFIG_${sym} is not set" >> "$cfg"
+              fi
+            done
           done
 
       - name: Update feeds
@@ -159,24 +163,66 @@ jobs:
       - name: Prepare kernel config (accept new Kconfig symbols)
         run: |
           cd src
-          # Generate the kernel .config and fold in NEW symbols non-interactively.
-          # "make olddefconfig" uses defaults for every symbol missing from
-          # config-6.18 (e.g. NET_DSA_TAG_RTL9303_8021AD from the ported patches)
-          # instead of prompting, which CI stdin cannot answer.
+          # The compile step's Kernel/Configure/Default RE-MERGES config fragments
+          # with kconfig.pl and overwrites the kernel .config. So a plain
+          # olddefconfig here is discarded. Instead we must WRITE THE MISSING
+          # SYMBOLS BACK INTO THE CONFIG FRAGMENT so the re-merge sees them.
           make target/linux/prepare V=s || true
           KDIR=$(find build_dir -type d -path '*linux-qualcommbe_ipq53xx/linux-6.18.*' | head -n1)
           echo "KDIR=$KDIR"
           test -n "$KDIR" || { echo "ERROR: kernel build dir not found"; exit 1; }
-          # Seed .config from the target config fragments if prepare did not.
           if [ ! -s "$KDIR/.config" ]; then
             cat target/linux/generic/config-6.18 \
                 target/linux/qualcommbe/config-6.18 \
                 target/linux/qualcommbe/ipq53xx/config-6.18 \
                 > "$KDIR/.config" 2>/dev/null || true
           fi
+          # olddefconfig resolves every NEW symbol to its default and writes a
+          # complete .config. Export KDIR so the Python snippet can find it.
           make -C "$KDIR" olddefconfig
-          echo "==== NEW symbol check ===="
-          grep -E 'NET_DSA_TAG_RTL9303' "$KDIR/.config" || echo "not present (ok)"
+          export KDIR
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          kdir = Path(os.environ['KDIR'])
+          kcfg = kdir / '.config'
+          frags = [
+              Path('target/linux/generic/config-6.18'),
+              Path('target/linux/qualcommbe/config-6.18'),
+              Path('target/linux/qualcommbe/ipq53xx/config-6.18'),
+          ]
+
+          def symbols(path):
+              out = {}
+              if not path.exists():
+                  return out
+              for line in path.read_text(errors='ignore').splitlines():
+                  m = re.match(r'^(?:#\s*)?(CONFIG_[A-Za-z0-9_]+)(?:=| is not set)', line)
+                  if m:
+                      out[m.group(1)] = line.strip()
+              return out
+
+          declared = {}
+          for f in frags:
+              declared.update(symbols(f))
+
+          full = symbols(kcfg)
+          missing = {k: v for k, v in full.items() if k not in declared}
+
+          # Write into the subtarget fragment (highest precedence in kconfig.pl).
+          target = frags[-1]
+          with target.open('a') as fh:
+              fh.write('\n# Auto-completed from olddefconfig to avoid syncconfig NEW prompts\n')
+              for name in sorted(missing):
+                  fh.write(missing[name] + '\n')
+          print('==== auto-completed %d NEW symbols into %s ====' % (len(missing), target))
+          for name in sorted(missing):
+              if 'DSA_TAG' in name or 'RTL' in name:
+                  print('  ' + missing[name])
+          PY
+          echo "==== verify: NEW symbols now in fragment ===="
+          grep -E 'NET_DSA_TAG_RTL(9303|837X)' target/linux/qualcommbe/ipq53xx/config-6.18 || true
 
       - name: Compile firmware
         run: |
