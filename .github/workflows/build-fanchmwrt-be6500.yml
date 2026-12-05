@@ -117,6 +117,15 @@ jobs:
           echo "==== ported device profile ===="
           grep -n -A9 'define Device/jdcloud_re-cs-06' src/target/linux/qualcommbe/image/ipq53xx.mk
 
+          # 6. Pre-declare a known NEW symbol introduced by the ported Realtek
+          # DSA patches, so kernel syncconfig does not stop to ask in CI.
+          for cfg in src/target/linux/generic/config-6.18 \
+                     src/target/linux/qualcommbe/ipq53xx/config-6.18; do
+            if [ -f "$cfg" ] && ! grep -q 'NET_DSA_TAG_RTL9303_8021AD' "$cfg"; then
+              echo '# CONFIG_NET_DSA_TAG_RTL9303_8021AD is not set' >> "$cfg"
+            fi
+          done
+
       - name: Update feeds
         run: |
           cd src
@@ -147,16 +156,32 @@ jobs:
           cd src
           make download -j$(nproc) || make download -j1 V=s
 
+      - name: Prepare kernel config (accept new Kconfig symbols)
+        run: |
+          cd src
+          # Generate the kernel .config and fold in NEW symbols non-interactively.
+          # "make olddefconfig" uses defaults for every symbol missing from
+          # config-6.18 (e.g. NET_DSA_TAG_RTL9303_8021AD from the ported patches)
+          # instead of prompting, which CI stdin cannot answer.
+          make target/linux/prepare V=s || true
+          KDIR=$(find build_dir -type d -path '*linux-qualcommbe_ipq53xx/linux-6.18.*' | head -n1)
+          echo "KDIR=$KDIR"
+          test -n "$KDIR" || { echo "ERROR: kernel build dir not found"; exit 1; }
+          # Seed .config from the target config fragments if prepare did not.
+          if [ ! -s "$KDIR/.config" ]; then
+            cat target/linux/generic/config-6.18 \
+                target/linux/qualcommbe/config-6.18 \
+                target/linux/qualcommbe/ipq53xx/config-6.18 \
+                > "$KDIR/.config" 2>/dev/null || true
+          fi
+          make -C "$KDIR" olddefconfig
+          echo "==== NEW symbol check ===="
+          grep -E 'NET_DSA_TAG_RTL9303' "$KDIR/.config" || echo "not present (ok)"
+
       - name: Compile firmware
         run: |
           cd src
-          # Ported kernel patches introduce NEW Kconfig symbols (e.g.
-          # NET_DSA_TAG_RTL9303_8021AD) that are absent from config-6.18.
-          # Kernel syncconfig then stops to ask, and CI stdin is non-interactive
-          # -> "syncconfig Error 1". Feed empty answers to accept defaults.
-          # This only answers kernel-level prompts; the OpenWrt device choice
-          # was already fixed by defconfig in the Configure step above.
-          yes '' | make -j$(nproc) || yes '' | make -j1 V=s
+          make -j$(nproc) || make -j1 V=s
 
       - name: Collect artifacts
         run: |
