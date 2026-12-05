@@ -163,35 +163,41 @@ jobs:
       - name: Prepare kernel config (accept new Kconfig symbols)
         run: |
           cd src
-          # The compile step's Kernel/Configure/Default RE-MERGES config fragments
-          # with kconfig.pl and overwrites the kernel .config. So a plain
-          # olddefconfig here is discarded. Instead we must WRITE THE MISSING
-          # SYMBOLS BACK INTO THE CONFIG FRAGMENT so the re-merge sees them.
+          # The compile step's Kernel/Configure/Default RE-MERGES all config
+          # fragments (config-6.18 AND config-default) with kconfig.pl and
+          # overwrites the kernel .config. To make olddefconfig see the SAME
+          # config the build will use, seed .config from ALL fragments in the
+          # same order OpenWrt merges them (generic -> target -> subtarget;
+          # config-6.18 then config-default), then write back only the symbols
+          # truly missing from every fragment.
           make target/linux/prepare V=s || true
           KDIR=$(find build_dir -type d -path '*linux-qualcommbe_ipq53xx/linux-6.18.*' | head -n1)
           echo "KDIR=$KDIR"
           test -n "$KDIR" || { echo "ERROR: kernel build dir not found"; exit 1; }
+
+          # Critical: VIKINGYFY keeps CONFIG_NET_DSA=y, CONFIG_NET_DSA_QCA8K=y,
+          # CONFIG_NET_DSA_TAG_QCA=y in the SUBTARGET config-default. Seeding
+          # only from config-6.18 (previous bug) lost these and PPE failed to
+          # link against dsa_port_from_netdev.
+          FRAGS="target/linux/generic/config-6.18 target/linux/generic/config-default \
+                 target/linux/qualcommbe/config-6.18 target/linux/qualcommbe/config-default \
+                 target/linux/qualcommbe/ipq53xx/config-6.18 target/linux/qualcommbe/ipq53xx/config-default"
           if [ ! -s "$KDIR/.config" ]; then
-            cat target/linux/generic/config-6.18 \
-                target/linux/qualcommbe/config-6.18 \
-                target/linux/qualcommbe/ipq53xx/config-6.18 \
-                > "$KDIR/.config" 2>/dev/null || true
+            : > "$KDIR/.config"
+            for f in $FRAGS; do
+              [ -f "$f" ] && cat "$f" >> "$KDIR/.config"
+            done
           fi
-          # olddefconfig resolves every NEW symbol to its default and writes a
-          # complete .config. Export KDIR so the Python snippet can find it.
           make -C "$KDIR" olddefconfig
           export KDIR
+          export FRAGS
           python3 - <<'PY'
           import os, re
           from pathlib import Path
 
           kdir = Path(os.environ['KDIR'])
           kcfg = kdir / '.config'
-          frags = [
-              Path('target/linux/generic/config-6.18'),
-              Path('target/linux/qualcommbe/config-6.18'),
-              Path('target/linux/qualcommbe/ipq53xx/config-6.18'),
-          ]
+          frags = [Path(p) for p in os.environ['FRAGS'].split()]
 
           def symbols(path):
               out = {}
@@ -210,19 +216,25 @@ jobs:
           full = symbols(kcfg)
           missing = {k: v for k, v in full.items() if k not in declared}
 
-          # Write into the subtarget fragment (highest precedence in kconfig.pl).
+          # Write into the subtarget config-default (highest precedence, and
+          # the file that actually carries the DSA=y settings for this board).
           target = frags[-1]
           with target.open('a') as fh:
               fh.write('\n# Auto-completed from olddefconfig to avoid syncconfig NEW prompts\n')
               for name in sorted(missing):
                   fh.write(missing[name] + '\n')
           print('==== auto-completed %d NEW symbols into %s ====' % (len(missing), target))
-          for name in sorted(missing):
-              if 'DSA_TAG' in name or 'RTL' in name:
-                  print('  ' + missing[name])
+
+          # Explicitly pin DSA/QCA8K on so PPE can link dsa_port_from_netdev.
+          with target.open('a') as fh:
+              fh.write('\n# PPE needs DSA core built in (not module) to resolve symbols\n')
+              for s in ['CONFIG_NET_DSA=y', 'CONFIG_NET_DSA_QCA8K=y',
+                        'CONFIG_NET_DSA_TAG_QCA=y']:
+                  fh.write(s + '\n')
           PY
-          echo "==== verify: NEW symbols now in fragment ===="
-          grep -E 'NET_DSA_TAG_RTL(9303|837X)' target/linux/qualcommbe/ipq53xx/config-6.18 || true
+          echo "==== verify: DSA + NEW symbols now in fragment ===="
+          grep -E 'CONFIG_NET_DSA=y|NET_DSA_TAG_RTL(9303|837X)' \
+            target/linux/qualcommbe/ipq53xx/config-default || true
 
       - name: Compile firmware
         run: |
