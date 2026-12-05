@@ -71,9 +71,17 @@ jobs:
           rm -rf src/target/linux/qualcommbe
           cp -a viking/target/linux/qualcommbe src/target/linux/qualcommbe
 
-          # 2. Generic 6.18 kernel patches needed by PPE/DSA/flowtable/ath12k on ipq53xx
+          # 2. Generic 6.18 kernel patches must be REPLACED, not merged.
+          # FanchmWrt and VIKINGYFY ship overlapping patch sets that name the
+          # same patch differently (e.g. 436 vs 436-01/436-02). Merging applies
+          # the same patch twice and the kernel build fails on a hunk conflict.
+          # Kernel source/config already come from VIKINGYFY, so use its full
+          # matching generic patch set for a self-consistent kernel tree.
           for d in backport-6.18 hack-6.18 pending-6.18; do
-            cp -a "viking/target/linux/generic/$d/." "src/target/linux/generic/$d/"
+            if [ -d "viking/target/linux/generic/$d" ]; then
+              rm -rf "src/target/linux/generic/$d"
+              cp -a "viking/target/linux/generic/$d" "src/target/linux/generic/$d"
+            fi
           done
           for f in config-6.18 kernel-6.18; do
             cp "viking/target/linux/generic/$f" "src/target/linux/generic/$f"
