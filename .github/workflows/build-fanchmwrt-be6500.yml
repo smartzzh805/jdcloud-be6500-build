@@ -118,23 +118,21 @@ jobs:
       - name: Configure for jdcloud_re-cs-06
         run: |
           cd src
-          # Same device list that succeeds on VIKINGYFY/immortalwrt in the
-          # official OpenWRT-CI config (Config/IPQ53XX.txt).
+          # IMPORTANT: this FanchmWrt snapshot uses the OLD single-device
+          # kconfig symbol: CONFIG_TARGET_<target>_<subtarget>_DEVICE_<device>.
+          # The newer CONFIG_TARGET_DEVICE_<target>_<subtarget>_DEVICE_<device>
+          # (used by VIKINGYFY multi-device CI) does NOT exist here and is
+          # silently dropped by defconfig, which then picks the default ubnt.
           cat > .config <<'EOF'
           CONFIG_TARGET_qualcommbe=y
           CONFIG_TARGET_qualcommbe_ipq53xx=y
-          CONFIG_TARGET_DEVICE_qualcommbe_ipq53xx_DEVICE_jdcloud_re-cs-06=y
-          CONFIG_TARGET_DEVICE_qualcommbe_ipq53xx_DEVICE_jdcloud_re-cs-08=y
-          CONFIG_TARGET_DEVICE_qualcommbe_ipq53xx_DEVICE_xiaomi_be3600-pro-wired-p5=y
-          CONFIG_TARGET_DEVICE_qualcommbe_ipq53xx_DEVICE_xiaomi_be3600-pro-wired-p8=y
-          CONFIG_TARGET_DEVICE_qualcommbe_ipq53xx_DEVICE_xiaomi_be6500=y
+          CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_jdcloud_re-cs-06=y
           EOF
           make defconfig
           echo "==== selected target/device ===="
           grep -iE 'qualcommbe|ipq53xx|jdcloud|re.cs.06' .config | head -30
-          # Do NOT run oldconfig: it resets the device choice to the default
-          # (ubnt_u7-pro-xgs) when all interactive answers are empty.
-          grep -q 'DEVICE_jdcloud_re-cs-06=y' .config || { echo "ERROR: device not selected"; exit 1; }
+          grep -q '^CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_jdcloud_re-cs-06=y' .config \
+            || { echo "ERROR: device not selected"; exit 1; }
 
       - name: Download sources
         run: |
