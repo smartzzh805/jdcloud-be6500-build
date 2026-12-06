@@ -112,6 +112,27 @@ jobs:
           cp viking/package/firmware/ipq-wifi/Makefile src/package/firmware/ipq-wifi/Makefile
           cp viking/package/firmware/linux-firmware/qca_ath12k.mk src/package/firmware/linux-firmware/qca_ath12k.mk
 
+          # 3b. WLAN firmware for IPQ5332 / QCN9274 (ath12k).
+          #     The board DTS (ipq5332-common-wifi.dtsi) loads the WLAN
+          #     subsystem firmware from
+          #         firmware-name = "ath12k/IPQ5332/hw1.0/q6_fw0.mdt";
+          #     The generic OpenWrt / linux-firmware packages only ship QCN9274
+          #     blobs, so the radio never comes up ("no wireless radio device
+          #     found"). VIKINGYFY ships the matching blobs as
+          #     ath12k-firmware-{ipq5332,qcn9274}-ddwrt (their
+          #     package/firmware/ath12k-firmware) and the ipq53xx subtarget
+          #     already lists them in DEFAULT_PACKAGES - they were silently
+          #     dropped before because that package did not exist in this tree.
+          mkdir -p src/package/firmware/ath12k-firmware
+          cp viking/package/firmware/ath12k-firmware/Makefile \
+             src/package/firmware/ath12k-firmware/Makefile
+          grep -q 'ath12k-firmware-ipq5332-ddwrt' \
+            src/package/firmware/ath12k-firmware/Makefile \
+            || { echo "ERROR: ath12k-firmware package not ported"; exit 1; }
+          grep -q 'ath12k-firmware-ipq5332-ddwrt' \
+            src/target/linux/qualcommbe/ipq53xx/target.mk \
+            || { echo "ERROR: subtarget does not request IPQ5332 WLAN firmware"; exit 1; }
+
           # 4. Keep DEFAULT_PACKAGES limited to what FanchmWrt/OpenWrt feeds provide
           python3 - <<'PY'
           from pathlib import Path
@@ -122,7 +143,7 @@ jobs:
           blocks = '''DEFAULT_PACKAGES += \\
           kmod-usb3 kmod-usb-dwc3 kmod-usb-dwc3-qcom \\
           kmod-leds-gpio kmod-gpio-button-hotplug \\
-          kmod-ath12k ath12k-firmware-qcn9274 \\
+          kmod-ath12k ath12k-firmware-ipq5332-ddwrt ath12k-firmware-qcn9274-ddwrt \\
           kmod-qcom-ppe \\
           wpad-basic-mbedtls uboot-envtools \\
           e2fsprogs kmod-fs-ext4 losetup
@@ -131,9 +152,14 @@ jobs:
           p.write_text(s[:start] + blocks + s[end:])
           PY
 
-          # 5. Make sure WiFi firmware is present in the device profile
-          sed -i 's/DEVICE_PACKAGES := ipq-wifi-jdcloud_re-cs-06/DEVICE_PACKAGES := ipq-wifi-jdcloud_re-cs-06 ath12k-firmware-qcn9274/' \
-            src/target/linux/qualcommbe/image/ipq53xx.mk
+          # 5. Device profile: keep the device specific board data
+          #    (ipq-wifi ships board-2.bin as an *overlay*, so it overrides the
+          #    generic board file shipped by the firmware package instead of
+          #    conflicting with it). The WLAN firmware packages come from the
+          #    subtarget DEFAULT_PACKAGES, so nothing to add here.
+          grep -n 'DEVICE_PACKAGES := ipq-wifi-jdcloud_re-cs-06' \
+            src/target/linux/qualcommbe/image/ipq53xx.mk \
+            || { echo "ERROR: ipq-wifi device package missing"; exit 1; }
 
           echo "==== ported device profile ===="
           grep -n -A9 'define Device/jdcloud_re-cs-06' src/target/linux/qualcommbe/image/ipq53xx.mk
@@ -154,84 +180,21 @@ jobs:
       - name: Update feeds
         run: |
           cd src
-          # OAF (OpenAppFilter) is not in the OpenWrt official feeds used by
-          # FanchmWrt. It lives in ImmortalWrt's feeds:
-          #   packages/net/open-app-filter -> kmod-oaf + appfilter
-          #   luci/applications/luci-app-appfilter -> web UI
-          # Add ImmortalWrt feeds under distinct names so official packages
-          # (udpxy/igmpproxy/adblock/adguardhome/transmission) still come from
-          # the official feed; only the OAF packages are pulled from ImmortalWrt.
-          grep -q 'src-git iw_packages' feeds.conf.default || \
-            echo 'src-git iw_packages https://github.com/immortalwrt/packages.git;master' >> feeds.conf.default
-          grep -q 'src-git iw_luci' feeds.conf.default || \
-            echo 'src-git iw_luci https://github.com/immortalwrt/luci.git;master' >> feeds.conf.default
+          # Only the official OpenWrt feeds are used. Everything we add
+          # (IPTV / ad-blocking / Transmission) is available there.
+          # NOTE: OpenAppFilter (OAF) is intentionally NOT included - FanchmWrt
+          # already ships its own behaviour management (fwx app filter suite),
+          # and the ImmortalWrt OAF kernel module does not build on GCC 14 /
+          # kernel 6.18 anyway.
           ./scripts/feeds update -a
           ./scripts/feeds install -a
-          # Prefer official versions of the packages that exist in both feeds.
-          # Remove any duplicate from the ImmortalWrt feeds to avoid ambiguity.
-          rm -rf feeds/iw_packages/net/udpxy feeds/iw_packages/net/igmpproxy \
-                 feeds/iw_packages/net/adblock feeds/iw_packages/net/adguardhome \
-                 feeds/iw_packages/net/transmission
-          rm -rf feeds/iw_luci/applications/luci-app-udpxy \
-                 feeds/iw_luci/applications/luci-app-adblock \
-                 feeds/iw_luci/applications/luci-app-adguardhome \
-                 feeds/iw_luci/applications/luci-app-transmission
-          ./scripts/feeds install -a
-          echo "==== OAF packages present? ===="
-          find feeds -maxdepth 3 -type d \( -name 'open-app-filter' -o -name 'luci-app-appfilter' \) -print
-          # ------------------------------------------------------------------
-          # OAF's out-of-tree kernel module was written for much older kernels
-          # and relies on warnings being non-fatal (missing prototypes, unused
-          # variables, declarations after statements, ...).  GCC 14 plus the
-          # 6.18 kbuild flags promote them to errors:
-          #   app_filter.c:450: error: no previous prototype ... [-Werror=...]
-          # Suppress via ccflags-y appended to the module's own Kbuild file:
-          # kbuild expands $(KBUILD_CFLAGS) BEFORE $(ccflags-y), so these
-          # -Wno-error= overrides win regardless of where -Werror came from.
-          python3 - <<'OAFPY'
-          p = 'feeds/iw_packages/net/open-app-filter/Makefile'
-          s = open(p, encoding='utf-8').read()
-          if 'OAF-warning-suppression' not in s:
-              flags = ' '.join([
-                  '-Wno-error=missing-prototypes',
-                  '-Wno-error=unused-variable',
-                  '-Wno-error=unused-function',
-                  '-Wno-error=declaration-after-statement',
-                  '-Wno-error=strict-prototypes',
-                  '-Wno-error=missing-declarations',
-                  '-Wno-error=implicit-fallthrough',
-                  '-Wno-error=missing-braces',
-                  '-Wno-error=parentheses',
-                  '-Wno-error=format',
-                  '-Wno-error=implicit-function-declaration',
-                  '-Wno-error=int-conversion',
-                  '-Wno-error=incompatible-pointer-types',
-              ])
-              # (a) userspace appfilter: append to TARGET_CFLAGS at file top
-              # (b) kernel module: ccflags-y must be INSIDE the module Kbuild
-              #     file, so the module is patched in Build/Prepare after the
-              #     source tarball is extracted.
-              block = (
-                  '\n# OAF-warning-suppression: GCC14 / kernel 6.18\n'
-                  'TARGET_CFLAGS += ' + flags + '\n\n'
-                  'define Build/Prepare\n'
-                  '\t$(call Build/Prepare/Default)\n'
-                  "\tprintf '\\n%s\\n' 'ccflags-y += " + flags + "' >> $(PKG_BUILD_DIR)/oaf/src/Makefile\n"
-                  'endef\n\n'
-              )
-              marker = '$(eval $(call KernelPackage,oaf))'
-              assert marker in s, 'OAF Makefile: KernelPackage marker missing'
-              s = s.replace(marker, block + marker, 1)
-              open(p, 'w', encoding='utf-8').write(s)
-              print('OAF Makefile patched (TARGET_CFLAGS + module ccflags-y)')
-          else:
-              print('OAF Makefile already patched')
-          OAFPY
-          grep -q "ccflags-y += -Wno-error=missing-prototypes" feeds/iw_packages/net/open-app-filter/Makefile \
-            || { echo "ERROR: OAF module warning suppression missing"; exit 1; }
-          grep -q "^TARGET_CFLAGS += -Wno-error" feeds/iw_packages/net/open-app-filter/Makefile \
-            || { echo "ERROR: OAF userspace warning suppression missing"; exit 1; }
-          echo "==== OAF warning suppression injected ===="
+          echo "==== feed packages for the extra features ===="
+          for p in net/udpxy net/igmpproxy net/adblock net/adguardhome \
+                   net/transmission applications/luci-app-udpxy \
+                   applications/luci-app-adblock applications/luci-app-adguardhome \
+                   applications/luci-app-transmission; do
+            find feeds -maxdepth 3 -type d -path "*/$p" -print
+          done
 
       - name: Configure for jdcloud_re-cs-06
         run: |
@@ -252,15 +215,13 @@ jobs:
           grep -q '^CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_jdcloud_re-cs-06=y' .config \
             || { echo "ERROR: device not selected"; exit 1; }
 
-          # --- Additional features: OAF + IPTV + Ad-blocking + Transmission ---
+          # --- Additional features: IPTV + Ad-blocking + Transmission ---
           # qbittorrent was requested but is NOT in OpenWrt official feeds
           # (ImmortalWrt-only, drags in Qt6/Boost). Use lightweight transmission
           # from the official feed instead.
+          # OAF (OpenAppFilter) is intentionally absent: FanchmWrt already ships
+          # its own behaviour management (the fwx app-filter suite).
           cat >> .config <<'PKGEOF'
-          CONFIG_PACKAGE_luci-app-appfilter=y
-          CONFIG_PACKAGE_appfilter=y
-          CONFIG_PACKAGE_kmod-oaf=y
-
           CONFIG_PACKAGE_luci-app-udpxy=y
           CONFIG_PACKAGE_udpxy=y
           CONFIG_PACKAGE_igmpproxy=y
@@ -278,12 +239,19 @@ jobs:
           # Fail fast if any requested package was silently dropped by defconfig
           echo "==== verify added packages ===="
           for sym in \
-            CONFIG_PACKAGE_luci-app-appfilter CONFIG_PACKAGE_appfilter CONFIG_PACKAGE_kmod-oaf \
             CONFIG_PACKAGE_udpxy CONFIG_PACKAGE_igmpproxy \
             CONFIG_PACKAGE_adguardhome CONFIG_PACKAGE_adblock \
             CONFIG_PACKAGE_transmission-daemon CONFIG_PACKAGE_luci-app-transmission; do
             grep -q "^${sym}=y" .config \
               || { echo "ERROR: requested package not selected: $sym"; grep -i "$sym" .config || true; exit 1; }
+          done
+          # WLAN firmware + board data. These come from DEFAULT_PACKAGES, so they
+          # may show up as CONFIG_DEFAULT_<pkg>=y as well as CONFIG_PACKAGE_<pkg>=y.
+          for sym in \
+            ath12k-firmware-ipq5332-ddwrt ath12k-firmware-qcn9274-ddwrt \
+            ipq-wifi-jdcloud_re-cs-06 kmod-ath12k; do
+            grep -qE "^CONFIG_(PACKAGE|DEFAULT)_${sym}=y" .config \
+              || { echo "ERROR: WLAN package not selected: $sym"; grep -i "$sym" .config || true; exit 1; }
           done
           echo "==== all added packages selected OK ===="
 
@@ -400,6 +368,35 @@ jobs:
           cd src
           make -j$(nproc) || make -j1 V=s
 
+      - name: Verify WLAN firmware in the image
+        run: |
+          cd src
+          # The board DTS loads the WLAN firmware from
+          #   ath12k/IPQ5332/hw1.0/q6_fw0.mdt
+          # If that is missing the ath12k radio never comes up and the device
+          # reports "no wireless radio device found". Verify the built rootfs
+          # BEFORE publishing a release, so we never ship a Wi-Fi-less image.
+          ROOT=$(ls -d build_dir/target-*/root-qualcommbe 2>/dev/null | head -n1)
+          echo "ROOT=$ROOT"
+          test -n "$ROOT" || { echo "ERROR: rootfs dir not found"; exit 1; }
+          echo "==== ath12k firmware tree in the image ===="
+          find "$ROOT/lib/firmware/ath12k" -maxdepth 3 -type f 2>/dev/null | head -40 || true
+          echo "==== check ===="
+          RC=0
+          for f in \
+            lib/firmware/ath12k/IPQ5332/hw1.0/q6_fw0.mdt \
+            lib/firmware/ath12k/IPQ5332/hw1.0/board-2.bin \
+            lib/firmware/ath12k/QCN9274/hw2.0/board-2.bin ; do
+            if [ -f "$ROOT/$f" ]; then
+              echo "OK      $f ($(stat -c%s "$ROOT/$f") bytes)"
+            else
+              echo "MISSING $f"
+              RC=1
+            fi
+          done
+          [ "$RC" = "0" ] || { echo "ERROR: WLAN firmware incomplete"; exit 1; }
+          echo "==== WLAN firmware complete ===="
+
       - name: Collect artifacts
         run: |
           mkdir -p artifacts
@@ -424,13 +421,21 @@ jobs:
             ipq53xx subtarget, RE-CS-06 DTS, QCA8386 DSA, PPE, ath12k board data.
 
             Added features:
-            - OAF / OpenAppFilter parental control (kmod-oaf + appfilter +
-              luci-app-appfilter, from ImmortalWrt feeds)
             - IPTV: udpxy (multicast-to-unicast) + igmpproxy + LuCI app
             - Ad-blocking: AdGuard Home + Adblock. NOTE both use DNS port 53,
               enable only ONE of them at runtime.
             - Transmission BitTorrent client (lightweight replacement for
               qbittorrent, which is not in OpenWrt official feeds) + LuCI app
+            - FanchmWrt's own behaviour management (fwx app filter suite) is
+              included; OpenAppFilter/OAF is deliberately NOT added.
+
+            WLAN firmware fix:
+            - IPQ5332 + QCN9274 ath12k firmware (ath12k-firmware-*-ddwrt) and
+              the device specific board data (ipq-wifi-jdcloud_re-cs-06) are
+              now part of the image. Without the IPQ5332 firmware
+              (ath12k/IPQ5332/hw1.0/q6_fw0.mdt, required by the board DTS) the
+              radio never comes up and the device reports "no wireless radio
+              device found".
 
             WARNING: test the initramfs .itb from RAM first. Do not write eMMC
             until Ethernet, Wi-Fi, reboot and recovery are verified. Flashing
