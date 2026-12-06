@@ -177,6 +177,35 @@ jobs:
             done
           done
 
+      - name: Add WLAN runtime overlay (ath12k module options + API1 board-data fallback)
+        run: |
+          cd src
+          # Rootfs overlay for the ipq53xx subtarget.
+          OVERLAY=target/linux/qualcommbe/ipq53xx/files
+          mkdir -p "$OVERLAY/etc/modules.d" \
+                   "$OVERLAY/lib/firmware/ath12k/IPQ5332/hw1.0"
+
+          # 1) ath12k module options.
+          #    cold_boot_cal=0 disables the cold-boot calibration read from the
+          #    eMMC CAL area. The BE6500 reference image (which is known to
+          #    bring up both radios) runs ath12k exactly like this, and a
+          #    failing cold-boot cal aborts the firmware load before the radio
+          #    is registered - which surfaces in LuCI as
+          #    "no wireless radio device found".
+          printf 'ath12k cold_boot_cal=0\n' > "$OVERLAY/etc/modules.d/ath12k"
+
+          # 2) API1 board-data fallback.
+          #    The IPQ5332 blob set ships bdwlan.bin (raw API1 board data).
+          #    ath12k first looks for the API2 container (board-2.bin) and
+          #    falls back to the API1 name. Expose the OEM blob under that
+          #    name too so the radio can still come up if the API2 container
+          #    is rejected by the running firmware.
+          ln -sf bdwlan.bin "$OVERLAY/lib/firmware/ath12k/IPQ5332/hw1.0/board.bin"
+
+          echo "==== WLAN overlay ===="
+          find "$OVERLAY" -type f -o -type l | sort
+          cat "$OVERLAY/etc/modules.d/ath12k"
+
       - name: Update feeds
         run: |
           cd src
@@ -234,6 +263,16 @@ jobs:
           CONFIG_PACKAGE_luci-app-transmission=y
           CONFIG_PACKAGE_transmission-daemon=y
           CONFIG_PACKAGE_transmission-web=y
+
+          # --- Network file sharing (SMB) ---
+          # OpenWrt official feed: net/samba4 + luci applications/luci-app-samba4.
+          # NOTE the LuCI app is named luci-app-samba4 (not luci-app-samba) in
+          # current LuCI. The zh-cn translation is optional -> set to =m so a
+          # missing translation module cannot break defconfig.
+          CONFIG_PACKAGE_samba4-server=y
+          CONFIG_PACKAGE_samba4-client=y
+          CONFIG_PACKAGE_luci-app-samba4=y
+          CONFIG_PACKAGE_luci-i18n-samba4-zh-cn=m
           PKGEOF
           make defconfig
           # Fail fast if any requested package was silently dropped by defconfig
@@ -241,7 +280,8 @@ jobs:
           for sym in \
             CONFIG_PACKAGE_udpxy CONFIG_PACKAGE_igmpproxy \
             CONFIG_PACKAGE_adguardhome CONFIG_PACKAGE_adblock \
-            CONFIG_PACKAGE_transmission-daemon CONFIG_PACKAGE_luci-app-transmission; do
+            CONFIG_PACKAGE_transmission-daemon CONFIG_PACKAGE_luci-app-transmission \
+            CONFIG_PACKAGE_samba4-server CONFIG_PACKAGE_luci-app-samba4; do
             grep -q "^${sym}=y" .config \
               || { echo "ERROR: requested package not selected: $sym"; grep -i "$sym" .config || true; exit 1; }
           done
@@ -371,30 +411,77 @@ jobs:
       - name: Verify WLAN firmware in the image
         run: |
           cd src
-          # The board DTS loads the WLAN firmware from
-          #   ath12k/IPQ5332/hw1.0/q6_fw0.mdt
-          # If that is missing the ath12k radio never comes up and the device
-          # reports "no wireless radio device found". Verify the built rootfs
-          # BEFORE publishing a release, so we never ship a Wi-Fi-less image.
+          # The board DTS (ipq5332-common-wifi.dtsi) requests:
+          #   &q6v5_wcss (remoteproc) firmware-name    = ath12k/IPQ5332/hw1.0/q6_fw0.mdt
+          #   &wifi0     (ath12k AHB)  firmware-name    = ath12k/IPQ5332/hw1.0/q6_fw1.mdt
+          #                                                    ath12k/IPQ5332/hw1.0/iu_fw.mdt
+          # and the PCIe radio (17cb:1109) is QCN9274 hw2.0, which needs the
+          # API2 bundle ath12k/QCN9274/hw2.0/{firmware-2.bin,board-2.bin}.
+          # If ANY of these blobs is missing the radio never registers and the
+          # device reports "no wireless radio device found".
           ROOT=$(ls -d build_dir/target-*/root-qualcommbe 2>/dev/null | head -n1)
           echo "ROOT=$ROOT"
           test -n "$ROOT" || { echo "ERROR: rootfs dir not found"; exit 1; }
-          echo "==== ath12k firmware tree in the image ===="
-          find "$ROOT/lib/firmware/ath12k" -maxdepth 3 -type f 2>/dev/null | head -40 || true
-          echo "==== check ===="
+
+          mkdir -p /tmp/wlan
+          echo "==== full ath12k firmware tree in the image ===="
+          ( cd "$ROOT" && find lib/firmware/ath12k lib/firmware/IPQ5332 lib/firmware/qcn92* \
+              -printf '%y %10s %p -> %l\n' 2>/dev/null | sort ) | tee /tmp/wlan/tree.txt
+
+          echo "==== ath12k kernel module present? ===="
+          ( cd "$ROOT" && find . -name 'ath12k*.ko*' -printf '%10s %p\n' 2>/dev/null ) \
+            | tee /tmp/wlan/modules.txt
+
+          echo "==== required WLAN blobs ===="
           RC=0
           for f in \
             lib/firmware/ath12k/IPQ5332/hw1.0/q6_fw0.mdt \
+            lib/firmware/ath12k/IPQ5332/hw1.0/q6_fw1.mdt \
+            lib/firmware/ath12k/IPQ5332/hw1.0/iu_fw.mdt \
             lib/firmware/ath12k/IPQ5332/hw1.0/board-2.bin \
-            lib/firmware/ath12k/QCN9274/hw2.0/board-2.bin ; do
-            if [ -f "$ROOT/$f" ]; then
-              echo "OK      $f ($(stat -c%s "$ROOT/$f") bytes)"
+            lib/firmware/ath12k/IPQ5332/hw1.0/board.bin \
+            lib/firmware/ath12k/IPQ5332/hw1.0/regdb.bin \
+            lib/firmware/ath12k/QCN9274/hw2.0/firmware-2.bin \
+            lib/firmware/ath12k/QCN9274/hw2.0/board-2.bin \
+            lib/firmware/ath12k/QCN9274/hw2.0/regdb.bin ; do
+            if [ -e "$ROOT/$f" ]; then
+              echo "OK      $f ($(stat -Lc%s "$ROOT/$f") bytes)"
             else
               echo "MISSING $f"
               RC=1
             fi
           done
+
+          # Compare the installed blobs against the upstream ddwrt package
+          # sources. ipq-wifi installs board-2.bin as an OVERLAY, so it
+          # deliberately replaces the generic blob for this board. Report
+          # exactly which files were replaced - that is the only way to tell
+          # "missing board data" from "board data of the wrong flavour".
+          echo "==== board-2.bin provenance (image vs ddwrt source) ===="
+          SRC=$(find build_dir -maxdepth 2 -type d -name 'ath12k-firmware-*' 2>/dev/null | head -n1)
+          echo "ddwrt source dir: ${SRC:-<not found>}"
+          for rel in IPQ5332/hw1.0 QCN9274/hw2.0 QCN9274/hw1.0; do
+            for b in board-2.bin board.bin regdb.bin firmware-2.bin; do
+              img="$ROOT/lib/firmware/ath12k/$rel/$b"
+              src="$SRC/$rel/$b"
+              if [ -e "$img" ] || [ -e "$src" ]; then
+                i=$( [ -e "$img" ] && md5sum "$img" | cut -d' ' -f1 || echo "-" )
+                s=$( [ -e "$src" ] && md5sum "$src" | cut -d' ' -f1 || echo "-" )
+                if [ "$i" = "$s" ]; then tag="same-as-ddwrt"
+                elif [ "$i" = "-" ]; then tag="ONLY-IN-SOURCE"
+                elif [ "$s" = "-" ]; then tag="ONLY-IN-IMAGE"
+                else tag="OVERRIDDEN-by-ipq-wifi"; fi
+                printf '%-28s %-18s img=%s src=%s %s\n' "$rel/$b" "$tag" "${i:0:12}" "${s:0:12}" \
+                  | tee -a /tmp/wlan/provenance.txt
+              fi
+            done
+          done
+
+          cat /tmp/wlan/provenance.txt 2>/dev/null || true
+
           [ "$RC" = "0" ] || { echo "ERROR: WLAN firmware incomplete"; exit 1; }
+          grep -q 'ath12k' /tmp/wlan/modules.txt \
+            || { echo "ERROR: ath12k kernel module missing from the image"; exit 1; }
           echo "==== WLAN firmware complete ===="
 
       - name: Collect artifacts
@@ -404,6 +491,11 @@ jobs:
             \( -name '*.bin' -o -name '*.itb' -o -name '*sha256*' -o -name '*.manifest' \) \
             -exec cp -v {} artifacts/ \;
           cp -v src/.config artifacts/final.config.txt
+          # Ship the WLAN diagnostics next to the images so the radio state can
+          # be verified without unpacking a 40 MB image by hand.
+          [ -f /tmp/wlan/tree.txt ] && cp -v /tmp/wlan/tree.txt artifacts/wlan-firmware-tree.txt || true
+          [ -f /tmp/wlan/provenance.txt ] && cp -v /tmp/wlan/provenance.txt artifacts/wlan-board-data-provenance.txt || true
+          [ -f /tmp/wlan/modules.txt ] && cp -v /tmp/wlan/modules.txt artifacts/wlan-kernel-modules.txt || true
           echo "==== artifacts ===="
           ls -lh artifacts
           df -h .
@@ -426,16 +518,43 @@ jobs:
               enable only ONE of them at runtime.
             - Transmission BitTorrent client (lightweight replacement for
               qbittorrent, which is not in OpenWrt official feeds) + LuCI app
+            - Network file sharing: samba4-server / samba4-client + LuCI
+              app (luci-app-samba4). Service is managed under
+              Services -> SMB (or via /etc/init.d/samba4).
             - FanchmWrt's own behaviour management (fwx app filter suite) is
               included; OpenAppFilter/OAF is deliberately NOT added.
 
-            WLAN firmware fix:
+            HOW TO FLASH (read this, it matters):
+            - `*-initramfs-uImage.itb` is a FIT image meant for RAM boot.
+              Upload it to the uBootKit **Initramfs** page. If you upload it
+              to the uBootKit **firmware-update** page you get
+              "expected Single image, got FIT image" - that page only accepts
+              single-file flash packages and writes the factory HLOS path.
+            - The persistent image is `*-squashfs-sysupgrade.bin`. Install it
+              from the running (RAM) system via LuCI -> System -> Backup and
+              Upgrade -> Upload Firmware, and do NOT tick "keep settings".
+            - `*-squashfs-factory.bin` is the raw single image for eMMC
+              flashing with a replacement U-Boot. Never touch ART/p17 or
+              factory/p25.
+
+            WLAN status:
             - IPQ5332 + QCN9274 ath12k firmware (ath12k-firmware-*-ddwrt) and
               the device specific board data (ipq-wifi-jdcloud_re-cs-06) are
-              now part of the image. Without the IPQ5332 firmware
-              (ath12k/IPQ5332/hw1.0/q6_fw0.mdt, required by the board DTS) the
-              radio never comes up and the device reports "no wireless radio
-              device found".
+              part of the image. The board DTS loads
+              ath12k/IPQ5332/hw1.0/{q6_fw0,q6_fw1,iu_fw}.mdt and the PCIe
+              radio (17cb:1109) loads ath12k/QCN9274/hw2.0/firmware-2.bin.
+              If any of those blobs is missing the radio never registers and
+              the device reports "no wireless radio device found".
+            - ath12k is loaded with `cold_boot_cal=0` (the board has no usable
+              cold-boot calibration area) and the OEM API1 board blob is
+              exposed as board.bin next to board-2.bin.
+            - `wlan-firmware-tree.txt`, `wlan-board-data-provenance.txt` and
+              `wlan-kernel-modules.txt` in this release list the exact blobs
+              shipped in the image and which board-2.bin was overridden by
+              the per-device ipq-wifi package.
+            - To check the radio on the device: `dmesg | grep -i ath12k`
+              (expect "ath12k ... firmware loaded" / "MHI device registered")
+              and `ip -br link show` (expect wlan0/wlan1).
 
             WARNING: test the initramfs .itb from RAM first. Do not write eMMC
             until Ethernet, Wi-Fi, reboot and recovery are verified. Flashing
