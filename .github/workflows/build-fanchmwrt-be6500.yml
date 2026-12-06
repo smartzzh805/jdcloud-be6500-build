@@ -77,12 +77,25 @@ jobs:
           # the same patch twice and the kernel build fails on a hunk conflict.
           # Kernel source/config already come from VIKINGYFY, so use its full
           # matching generic patch set for a self-consistent kernel tree.
+          #
+          # BUT: FanchmWrt's private 951 patch adds struct nf_conn.fwx_data and
+          # the nf_fwx_user hooks that its fwx.ko kernel module needs to build.
+          # Save it before the wholesale replacement, restore afterwards.
+          # (952/shortcut-fe is NOT restored: it touches core net files and
+          # fwx.ko does not depend on it.)
+          FWX_PATCH=951-fwx-nf-conn-struct-user-hook.patch
+          test -f "src/target/linux/generic/hack-6.18/$FWX_PATCH" \
+            || { echo "ERROR: FanchmWrt fwx patch not found"; exit 1; }
+          cp "src/target/linux/generic/hack-6.18/$FWX_PATCH" "/tmp/$FWX_PATCH"
           for d in backport-6.18 hack-6.18 pending-6.18; do
             if [ -d "viking/target/linux/generic/$d" ]; then
               rm -rf "src/target/linux/generic/$d"
               cp -a "viking/target/linux/generic/$d" "src/target/linux/generic/$d"
             fi
           done
+          cp "/tmp/$FWX_PATCH" "src/target/linux/generic/hack-6.18/$FWX_PATCH"
+          echo "==== restored FanchmWrt private fwx patch ===="
+          ls -1 src/target/linux/generic/hack-6.18/ | grep fwx
           for f in config-6.18 kernel-6.18; do
             cp "viking/target/linux/generic/$f" "src/target/linux/generic/$f"
           done
@@ -174,6 +187,16 @@ jobs:
           KDIR=$(find build_dir -type d -path '*linux-qualcommbe_ipq53xx/linux-6.18.*' | head -n1)
           echo "KDIR=$KDIR"
           test -n "$KDIR" || { echo "ERROR: kernel build dir not found"; exit 1; }
+
+          # Fail fast (within minutes, not after a 70-min build) if the
+          # restored FanchmWrt fwx patch did not apply cleanly on the
+          # VIKINGYFY kernel tree. Check both the struct field and the hook
+          # implementation the patch is supposed to add.
+          grep -q 'struct nf_fwx_data' "$KDIR/include/net/netfilter/nf_conntrack.h" \
+            || { echo "ERROR: fwx patch did not apply (nf_conn.fwx_data missing)"; exit 1; }
+          grep -q 'nf_fwx_user_register_ops' "$KDIR/net/netfilter/nf_conntrack_core.c" \
+            || { echo "ERROR: fwx patch did not apply (nf_fwx_user hooks missing)"; exit 1; }
+          echo "==== FanchmWrt fwx patch verified in kernel tree ===="
 
           # Critical: VIKINGYFY keeps CONFIG_NET_DSA=y, CONFIG_NET_DSA_QCA8K=y,
           # CONFIG_NET_DSA_TAG_QCA=y in the SUBTARGET config-default. Seeding
