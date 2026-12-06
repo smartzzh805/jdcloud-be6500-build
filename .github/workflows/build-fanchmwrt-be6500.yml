@@ -179,6 +179,8 @@ jobs:
           ./scripts/feeds install -a
           echo "==== OAF packages present? ===="
           find feeds -maxdepth 3 -type d \( -name 'open-app-filter' -o -name 'luci-app-appfilter' \) -print
+
+      - name: Configure for jdcloud_re-cs-06
         run: |
           cd src
           # IMPORTANT: this FanchmWrt snapshot uses the OLD single-device
