@@ -154,10 +154,31 @@ jobs:
       - name: Update feeds
         run: |
           cd src
+          # OAF (OpenAppFilter) is not in the OpenWrt official feeds used by
+          # FanchmWrt. It lives in ImmortalWrt's feeds:
+          #   packages/net/open-app-filter -> kmod-oaf + appfilter
+          #   luci/applications/luci-app-appfilter -> web UI
+          # Add ImmortalWrt feeds under distinct names so official packages
+          # (udpxy/igmpproxy/adblock/adguardhome/transmission) still come from
+          # the official feed; only the OAF packages are pulled from ImmortalWrt.
+          grep -q 'src-git iw_packages' feeds.conf.default || \
+            echo 'src-git iw_packages https://github.com/immortalwrt/packages.git;master' >> feeds.conf.default
+          grep -q 'src-git iw_luci' feeds.conf.default || \
+            echo 'src-git iw_luci https://github.com/immortalwrt/luci.git;master' >> feeds.conf.default
           ./scripts/feeds update -a
           ./scripts/feeds install -a
-
-      - name: Configure for jdcloud_re-cs-06
+          # Prefer official versions of the packages that exist in both feeds.
+          # Remove any duplicate from the ImmortalWrt feeds to avoid ambiguity.
+          rm -rf feeds/iw_packages/net/udpxy feeds/iw_packages/net/igmpproxy \
+                 feeds/iw_packages/net/adblock feeds/iw_packages/net/adguardhome \
+                 feeds/iw_packages/net/transmission
+          rm -rf feeds/iw_luci/applications/luci-app-udpxy \
+                 feeds/iw_luci/applications/luci-app-adblock \
+                 feeds/iw_luci/applications/luci-app-adguardhome \
+                 feeds/iw_luci/applications/luci-app-transmission
+          ./scripts/feeds install -a
+          echo "==== OAF packages present? ===="
+          find feeds -maxdepth 3 -type d \( -name 'open-app-filter' -o -name 'luci-app-appfilter' \) -print
         run: |
           cd src
           # IMPORTANT: this FanchmWrt snapshot uses the OLD single-device
@@ -175,6 +196,41 @@ jobs:
           grep -iE 'qualcommbe|ipq53xx|jdcloud|re.cs.06' .config | head -30
           grep -q '^CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_jdcloud_re-cs-06=y' .config \
             || { echo "ERROR: device not selected"; exit 1; }
+
+          # --- Additional features: OAF + IPTV + Ad-blocking + Transmission ---
+          # qbittorrent was requested but is NOT in OpenWrt official feeds
+          # (ImmortalWrt-only, drags in Qt6/Boost). Use lightweight transmission
+          # from the official feed instead.
+          cat >> .config <<'PKGEOF'
+          CONFIG_PACKAGE_luci-app-appfilter=y
+          CONFIG_PACKAGE_appfilter=y
+          CONFIG_PACKAGE_kmod-oaf=y
+
+          CONFIG_PACKAGE_luci-app-udpxy=y
+          CONFIG_PACKAGE_udpxy=y
+          CONFIG_PACKAGE_igmpproxy=y
+
+          CONFIG_PACKAGE_luci-app-adguardhome=y
+          CONFIG_PACKAGE_adguardhome=y
+          CONFIG_PACKAGE_luci-app-adblock=y
+          CONFIG_PACKAGE_adblock=y
+
+          CONFIG_PACKAGE_luci-app-transmission=y
+          CONFIG_PACKAGE_transmission-daemon=y
+          CONFIG_PACKAGE_transmission-web=y
+          PKGEOF
+          make defconfig
+          # Fail fast if any requested package was silently dropped by defconfig
+          echo "==== verify added packages ===="
+          for sym in \
+            CONFIG_PACKAGE_luci-app-appfilter CONFIG_PACKAGE_appfilter CONFIG_PACKAGE_kmod-oaf \
+            CONFIG_PACKAGE_udpxy CONFIG_PACKAGE_igmpproxy \
+            CONFIG_PACKAGE_adguardhome CONFIG_PACKAGE_adblock \
+            CONFIG_PACKAGE_transmission-daemon CONFIG_PACKAGE_luci-app-transmission; do
+            grep -q "^${sym}=y" .config \
+              || { echo "ERROR: requested package not selected: $sym"; grep -i "$sym" .config || true; exit 1; }
+          done
+          echo "==== all added packages selected OK ===="
 
       - name: Download sources
         run: |
@@ -311,6 +367,15 @@ jobs:
             Base: fanchmwrt/fanchmwrt-snapshot @ fanchmwrt-26.11 (kernel 6.18)
             Device support ported from VIKINGYFY/immortalwrt @ owrt:
             ipq53xx subtarget, RE-CS-06 DTS, QCA8386 DSA, PPE, ath12k board data.
+
+            Added features:
+            - OAF / OpenAppFilter parental control (kmod-oaf + appfilter +
+              luci-app-appfilter, from ImmortalWrt feeds)
+            - IPTV: udpxy (multicast-to-unicast) + igmpproxy + LuCI app
+            - Ad-blocking: AdGuard Home + Adblock. NOTE both use DNS port 53,
+              enable only ONE of them at runtime.
+            - Transmission BitTorrent client (lightweight replacement for
+              qbittorrent, which is not in OpenWrt official feeds) + LuCI app
 
             WARNING: test the initramfs .itb from RAM first. Do not write eMMC
             until Ethernet, Wi-Fi, reboot and recovery are verified. Flashing
