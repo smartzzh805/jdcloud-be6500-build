@@ -179,6 +179,59 @@ jobs:
           ./scripts/feeds install -a
           echo "==== OAF packages present? ===="
           find feeds -maxdepth 3 -type d \( -name 'open-app-filter' -o -name 'luci-app-appfilter' \) -print
+          # ------------------------------------------------------------------
+          # OAF's out-of-tree kernel module was written for much older kernels
+          # and relies on warnings being non-fatal (missing prototypes, unused
+          # variables, declarations after statements, ...).  GCC 14 plus the
+          # 6.18 kbuild flags promote them to errors:
+          #   app_filter.c:450: error: no previous prototype ... [-Werror=...]
+          # Suppress via ccflags-y appended to the module's own Kbuild file:
+          # kbuild expands $(KBUILD_CFLAGS) BEFORE $(ccflags-y), so these
+          # -Wno-error= overrides win regardless of where -Werror came from.
+          python3 - <<'OAFPY'
+          p = 'feeds/iw_packages/net/open-app-filter/Makefile'
+          s = open(p, encoding='utf-8').read()
+          if 'OAF-warning-suppression' not in s:
+              flags = ' '.join([
+                  '-Wno-error=missing-prototypes',
+                  '-Wno-error=unused-variable',
+                  '-Wno-error=unused-function',
+                  '-Wno-error=declaration-after-statement',
+                  '-Wno-error=strict-prototypes',
+                  '-Wno-error=missing-declarations',
+                  '-Wno-error=implicit-fallthrough',
+                  '-Wno-error=missing-braces',
+                  '-Wno-error=parentheses',
+                  '-Wno-error=format',
+                  '-Wno-error=implicit-function-declaration',
+                  '-Wno-error=int-conversion',
+                  '-Wno-error=incompatible-pointer-types',
+              ])
+              # (a) userspace appfilter: append to TARGET_CFLAGS at file top
+              # (b) kernel module: ccflags-y must be INSIDE the module Kbuild
+              #     file, so the module is patched in Build/Prepare after the
+              #     source tarball is extracted.
+              block = (
+                  '\n# OAF-warning-suppression: GCC14 / kernel 6.18\n'
+                  'TARGET_CFLAGS += ' + flags + '\n\n'
+                  'define Build/Prepare\n'
+                  '\t$(call Build/Prepare/Default)\n'
+                  "\tprintf '\\n%s\\n' 'ccflags-y += " + flags + "' >> $(PKG_BUILD_DIR)/oaf/src/Makefile\n"
+                  'endef\n\n'
+              )
+              marker = '$(eval $(call KernelPackage,oaf))'
+              assert marker in s, 'OAF Makefile: KernelPackage marker missing'
+              s = s.replace(marker, block + marker, 1)
+              open(p, 'w', encoding='utf-8').write(s)
+              print('OAF Makefile patched (TARGET_CFLAGS + module ccflags-y)')
+          else:
+              print('OAF Makefile already patched')
+          OAFPY
+          grep -q "ccflags-y += -Wno-error=missing-prototypes" feeds/iw_packages/net/open-app-filter/Makefile \
+            || { echo "ERROR: OAF module warning suppression missing"; exit 1; }
+          grep -q "^TARGET_CFLAGS += -Wno-error" feeds/iw_packages/net/open-app-filter/Makefile \
+            || { echo "ERROR: OAF userspace warning suppression missing"; exit 1; }
+          echo "==== OAF warning suppression injected ===="
 
       - name: Configure for jdcloud_re-cs-06
         run: |
