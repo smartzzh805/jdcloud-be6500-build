@@ -210,8 +210,10 @@ jobs:
           # sfe_ipv4.c sets skb->fast_forwarded, which only exists if 952 applied.
           grep -q 'fast_forwarded' "$KDIR/include/linux/skbuff.h" \
             || { echo "ERROR: shortcut-fe patch did not apply (skb->fast_forwarded missing)"; exit 1; }
-          grep -q 'CONFIG_SHORTCUT_FE' "$KDIR/net/Kconfig" \
-            || { echo "ERROR: shortcut-fe patch did not apply (CONFIG_SHORTCUT_FE missing)"; exit 1; }
+          # Kconfig syntax is "config SHORTCUT_FE" (no CONFIG_ prefix in the
+          # Kconfig file itself; the CONFIG_ prefix only appears in .config).
+          grep -q '^config SHORTCUT_FE' "$KDIR/net/Kconfig" \
+            || { echo "ERROR: shortcut-fe patch did not apply (config SHORTCUT_FE missing)"; exit 1; }
           echo "==== FanchmWrt shortcut-fe patch verified in kernel tree ===="
 
           # Critical: VIKINGYFY keeps CONFIG_NET_DSA=y, CONFIG_NET_DSA_QCA8K=y,
@@ -276,6 +278,11 @@ jobs:
           echo "==== verify: DSA/SFE + NEW symbols now in fragment ===="
           grep -E 'CONFIG_NET_DSA=y|CONFIG_SHORTCUT_FE=y|NET_DSA_TAG_RTL(9303|837X)' \
             target/linux/qualcommbe/ipq53xx/config-default || true
+          # Hard-fail if the SHORTCUT_FE=y pin is missing/overridden, otherwise
+          # shortcut-fe.ko will fail again after another 70-minute build.
+          grep -q '^CONFIG_SHORTCUT_FE=y$' target/linux/qualcommbe/ipq53xx/config-default \
+            || { echo "ERROR: CONFIG_SHORTCUT_FE=y pin missing"; exit 1; }
+          echo "==== CONFIG_SHORTCUT_FE=y pin verified ===="
 
       - name: Compile firmware
         run: |
