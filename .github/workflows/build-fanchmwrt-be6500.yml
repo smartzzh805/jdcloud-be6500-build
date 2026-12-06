@@ -78,24 +78,32 @@ jobs:
           # Kernel source/config already come from VIKINGYFY, so use its full
           # matching generic patch set for a self-consistent kernel tree.
           #
-          # BUT: FanchmWrt's private 951 patch adds struct nf_conn.fwx_data and
-          # the nf_fwx_user hooks that its fwx.ko kernel module needs to build.
-          # Save it before the wholesale replacement, restore afterwards.
-          # (952/shortcut-fe is NOT restored: it touches core net files and
-          # fwx.ko does not depend on it.)
-          FWX_PATCH=951-fwx-nf-conn-struct-user-hook.patch
-          test -f "src/target/linux/generic/hack-6.18/$FWX_PATCH" \
-            || { echo "ERROR: FanchmWrt fwx patch not found"; exit 1; }
-          cp "src/target/linux/generic/hack-6.18/$FWX_PATCH" "/tmp/$FWX_PATCH"
+          # BUT: FanchmWrt's private kernel patches are needed by its own packages:
+          #   951-fwx-nf-conn-struct-user-hook.patch -> struct nf_conn.fwx_data +
+          #     nf_fwx_user hooks, required by fwx.ko
+          #   952-net-netfilter-shortcut-fe-hook.patch -> skb->fast_forwarded +
+          #     SFE receive hook, required by shortcut-fe.ko (pulled in by fcm)
+          # Save BOTH before the wholesale replacement, restore afterwards.
+          # Note: VIKINGYFY also ships a 952-* patch, but with a DIFFERENT filename
+          # (952-net-conntrack-events-support-multiple-registrant.patch), so the
+          # two coexist. They also touch different hunks of nf_conntrack_core.c.
+          PRIVATE_PATCHES="951-fwx-nf-conn-struct-user-hook.patch 952-net-netfilter-shortcut-fe-hook.patch"
+          for p in $PRIVATE_PATCHES; do
+            test -f "src/target/linux/generic/hack-6.18/$p" \
+              || { echo "ERROR: FanchmWrt private patch $p not found"; exit 1; }
+            cp "src/target/linux/generic/hack-6.18/$p" "/tmp/$p"
+          done
           for d in backport-6.18 hack-6.18 pending-6.18; do
             if [ -d "viking/target/linux/generic/$d" ]; then
               rm -rf "src/target/linux/generic/$d"
               cp -a "viking/target/linux/generic/$d" "src/target/linux/generic/$d"
             fi
           done
-          cp "/tmp/$FWX_PATCH" "src/target/linux/generic/hack-6.18/$FWX_PATCH"
-          echo "==== restored FanchmWrt private fwx patch ===="
-          ls -1 src/target/linux/generic/hack-6.18/ | grep fwx
+          for p in $PRIVATE_PATCHES; do
+            cp "/tmp/$p" "src/target/linux/generic/hack-6.18/$p"
+          done
+          echo "==== restored FanchmWrt private kernel patches ===="
+          ls -1 src/target/linux/generic/hack-6.18/ | grep -E 'fwx|shortcut-fe'
           for f in config-6.18 kernel-6.18; do
             cp "viking/target/linux/generic/$f" "src/target/linux/generic/$f"
           done
@@ -198,6 +206,14 @@ jobs:
             || { echo "ERROR: fwx patch did not apply (nf_fwx_user hooks missing)"; exit 1; }
           echo "==== FanchmWrt fwx patch verified in kernel tree ===="
 
+          # Same fail-fast check for the restored shortcut-fe hook patch:
+          # sfe_ipv4.c sets skb->fast_forwarded, which only exists if 952 applied.
+          grep -q 'fast_forwarded' "$KDIR/include/linux/skbuff.h" \
+            || { echo "ERROR: shortcut-fe patch did not apply (skb->fast_forwarded missing)"; exit 1; }
+          grep -q 'CONFIG_SHORTCUT_FE' "$KDIR/net/Kconfig" \
+            || { echo "ERROR: shortcut-fe patch did not apply (CONFIG_SHORTCUT_FE missing)"; exit 1; }
+          echo "==== FanchmWrt shortcut-fe patch verified in kernel tree ===="
+
           # Critical: VIKINGYFY keeps CONFIG_NET_DSA=y, CONFIG_NET_DSA_QCA8K=y,
           # CONFIG_NET_DSA_TAG_QCA=y in the SUBTARGET config-default. Seeding
           # only from config-6.18 (previous bug) lost these and PPE failed to
@@ -248,15 +264,17 @@ jobs:
                   fh.write(missing[name] + '\n')
           print('==== auto-completed %d NEW symbols into %s ====' % (len(missing), target))
 
-          # Explicitly pin DSA/QCA8K on so PPE can link dsa_port_from_netdev.
+          # Explicitly pin DSA/QCA8K on so PPE can link dsa_port_from_netdev,
+          # and SHORTCUT_FE on so the 952 patch actually exposes skb->fast_forwarded
+          # (that field is behind #ifdef CONFIG_SHORTCUT_FE in skbuff.h).
           with target.open('a') as fh:
-              fh.write('\n# PPE needs DSA core built in (not module) to resolve symbols\n')
+              fh.write('\n# PPE needs DSA built in; shortcut-fe needs SHORTCUT_FE\n')
               for s in ['CONFIG_NET_DSA=y', 'CONFIG_NET_DSA_QCA8K=y',
-                        'CONFIG_NET_DSA_TAG_QCA=y']:
+                        'CONFIG_NET_DSA_TAG_QCA=y', 'CONFIG_SHORTCUT_FE=y']:
                   fh.write(s + '\n')
           PY
-          echo "==== verify: DSA + NEW symbols now in fragment ===="
-          grep -E 'CONFIG_NET_DSA=y|NET_DSA_TAG_RTL(9303|837X)' \
+          echo "==== verify: DSA/SFE + NEW symbols now in fragment ===="
+          grep -E 'CONFIG_NET_DSA=y|CONFIG_SHORTCUT_FE=y|NET_DSA_TAG_RTL(9303|837X)' \
             target/linux/qualcommbe/ipq53xx/config-default || true
 
       - name: Compile firmware
