@@ -647,10 +647,13 @@ jobs:
             RC=1
           else
             echo "backports config: $BCFG"
-            for sym in CPTCFG_ATH12K=y CPTCFG_ATH12K_AHB=y \
-                       CPTCFG_ATH12K_PPE_DS_SUPPORT=y CPTCFG_ATH12K_COREDUMP=y; do
-              if grep -q "^$sym" "$BCFG"; then
-                echo "OK      $sym"
+            grep -E '^CPTCFG_ATH12K(_AHB|_PPE_DS_SUPPORT|_COREDUMP)?=' "$BCFG" || true
+            # ATH12K itself is a tristate and is built as =m; the three
+            # feature flags below are boolean =y. Accept either form.
+            for sym in CPTCFG_ATH12K CPTCFG_ATH12K_AHB \
+                       CPTCFG_ATH12K_PPE_DS_SUPPORT CPTCFG_ATH12K_COREDUMP; do
+              if grep -qE "^${sym}=[my]" "$BCFG"; then
+                echo "OK      $sym ($(grep -m1 -E "^${sym}=" "$BCFG" | cut -d= -f2))"
               else
                 echo "MISSING $sym"
                 RC=1
