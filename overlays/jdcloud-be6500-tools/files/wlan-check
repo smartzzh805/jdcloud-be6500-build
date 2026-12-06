@@ -1,0 +1,39 @@
+#!/bin/sh
+# wlan-check - report the ath12k radio state of the JDCloud BE6500 (RE-CS-06).
+# Run it on the router and paste the output back when the radios are missing.
+
+echo "=== system ==="
+uname -a
+cat /etc/openwrt_release 2>/dev/null | head -n 3
+
+echo
+echo "=== ath12k module ==="
+lsmod | grep -i ath12k || echo "ath12k module is NOT loaded"
+
+echo
+echo "=== firmware blobs shipped in the rootfs ==="
+for d in /lib/firmware/ath12k/IPQ5332/hw1.0 \
+         /lib/firmware/ath12k/QCN9274/hw2.0 \
+         /lib/firmware/ath12k/QCN9274/hw1.0; do
+	[ -d "$d" ] || continue
+	echo "-- $d"
+	ls -l "$d" | sed 's/^/   /'
+done
+
+echo
+echo "=== kernel messages (ath12k / wcss / remoteproc / mhi) ==="
+dmesg | grep -iE 'ath12k|wcss|q6v5|remoteproc|firmware|mhi|17cb|board' | tail -n 100
+
+echo
+echo "=== network interfaces ==="
+ip -br link 2>/dev/null || ip link
+echo
+if command -v iw >/dev/null 2>&1; then
+	iw dev
+else
+	echo "iw is not installed (no radio tooling)"
+fi
+
+echo
+echo "=== wireless UCI config ==="
+uci show wireless 2>/dev/null | head -n 60

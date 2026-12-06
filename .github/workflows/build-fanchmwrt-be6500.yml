@@ -177,34 +177,70 @@ jobs:
             done
           done
 
-      - name: Add WLAN runtime overlay (ath12k module options + API1 board-data fallback)
+      - name: Add WLAN board-data fallback + on-device radio diagnostics
         run: |
           cd src
-          # Rootfs overlay for the ipq53xx subtarget.
-          OVERLAY=target/linux/qualcommbe/ipq53xx/files
-          mkdir -p "$OVERLAY/etc/modules.d" \
-                   "$OVERLAY/lib/firmware/ath12k/IPQ5332/hw1.0"
+          # ------------------------------------------------------------------
+          # 1) API1 board-data fallback for the IPQ5332 radio.
+          #
+          #    ath12k resolves the board data in two steps
+          #    (drivers/net/wireless/ath/ath12k/core.c):
+          #      a) API2 container "board-2.bin" - looked up by board name
+          #         inside the typed container
+          #      b) API1 fallback "board.bin" (ATH12K_DEFAULT_BOARD_FILE) -
+          #         only used when the API2 lookup fails
+          #    The ddwrt firmware set ships the OEM API1 board data as
+          #    bdwlan.bin, so install it under the API1 name as well. When
+          #    board-2.bin resolves, board.bin is simply ignored - it is a
+          #    safety net for the case where the typed container does not
+          #    carry an entry for this board.
+          #
+          #    This MUST go through the package install step. OpenWrt's
+          #    rootfs overlay is the TOP LEVEL ./files dir
+          #    (include/image.mk -> prepare_rootfs(..., $(TOPDIR)/files)),
+          #    and rules.mk:file_copy() copies regular files and directories
+          #    only - symlinks are silently dropped. target/linux/<t>/<st>/files
+          #    is the KERNEL FILES_DIR (include/kernel.mk: FILES_DIR ?=
+          #    $(wildcard $(CURDIR)/files)), NOT a rootfs overlay, so files
+          #    placed there never reach the rootfs at all.
+          #
+          #    NOTE: no "cold_boot_cal" module option is set on purpose. That
+          #    knob only exists in the QSDK ath12k driver; the mainline 6.18
+          #    ath12k used here exposes just debug_mask/ftm_mode and takes the
+          #    calibration straight from board-2.bin.
+          # ------------------------------------------------------------------
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('package/firmware/ath12k-firmware/Makefile')
+          lines = p.read_text().splitlines()
+          if any('IPQ5332/hw1.0/board.bin' in l for l in lines):
+              print('==== API1 board.bin fallback already present ====')
+          else:
+              out, done = [], False
+              for l in lines:
+                  out.append(l)
+                  if not done and '$(PKG_BUILD_DIR)/IPQ5332/hw1.0/*' in l:
+                      pad = l[:len(l) - len(l.lstrip())]
+                      out.append(pad + '$(INSTALL_DATA) $(PKG_BUILD_DIR)/IPQ5332/hw1.0/bdwlan.bin $(1)/lib/firmware/ath12k/IPQ5332/hw1.0/board.bin')
+                      done = True
+              if not done:
+                  raise SystemExit('ERROR: unexpected ath12k-firmware Makefile layout')
+              p.write_text('\n'.join(out) + '\n')
+              print('==== patched ath12k-firmware Makefile: API1 board.bin fallback ====')
+          PY
+          grep -q 'IPQ5332/hw1.0/board.bin' package/firmware/ath12k-firmware/Makefile \
+            || { echo "ERROR: API1 board-data fallback not installed"; exit 1; }
+          sed -n '/ipq5332-ddwrt\/install/,/^endef/p' package/firmware/ath12k-firmware/Makefile
 
-          # 1) ath12k module options.
-          #    cold_boot_cal=0 disables the cold-boot calibration read from the
-          #    eMMC CAL area. The BE6500 reference image (which is known to
-          #    bring up both radios) runs ath12k exactly like this, and a
-          #    failing cold-boot cal aborts the firmware load before the radio
-          #    is registered - which surfaces in LuCI as
-          #    "no wireless radio device found".
-          printf 'ath12k cold_boot_cal=0\n' > "$OVERLAY/etc/modules.d/ath12k"
-
-          # 2) API1 board-data fallback.
-          #    The IPQ5332 blob set ships bdwlan.bin (raw API1 board data).
-          #    ath12k first looks for the API2 container (board-2.bin) and
-          #    falls back to the API1 name. Expose the OEM blob under that
-          #    name too so the radio can still come up if the API2 container
-          #    is rejected by the running firmware.
-          ln -sf bdwlan.bin "$OVERLAY/lib/firmware/ath12k/IPQ5332/hw1.0/board.bin"
-
-          echo "==== WLAN overlay ===="
-          find "$OVERLAY" -type f -o -type l | sort
-          cat "$OVERLAY/etc/modules.d/ath12k"
+          # ------------------------------------------------------------------
+          # 2) On-device diagnostics helper: /usr/bin/wlan-check
+          # ------------------------------------------------------------------
+          mkdir -p package/utils
+          cp -a ../recipes/overlays/jdcloud-be6500-tools package/utils/
+          test -f package/utils/jdcloud-be6500-tools/files/wlan-check \
+            || { echo "ERROR: wlan-check helper not found"; exit 1; }
+          echo "==== diagnostics package ===="
+          ls -l package/utils/jdcloud-be6500-tools package/utils/jdcloud-be6500-tools/files
 
       - name: Update feeds
         run: |
@@ -273,6 +309,9 @@ jobs:
           CONFIG_PACKAGE_samba4-client=y
           CONFIG_PACKAGE_luci-app-samba4=y
           CONFIG_PACKAGE_luci-i18n-samba4-zh-cn=m
+
+          # --- On-device WLAN diagnostics helper (/usr/bin/wlan-check) ---
+          CONFIG_PACKAGE_jdcloud-be6500-tools=y
           PKGEOF
           make defconfig
           # Fail fast if any requested package was silently dropped by defconfig
@@ -281,7 +320,8 @@ jobs:
             CONFIG_PACKAGE_udpxy CONFIG_PACKAGE_igmpproxy \
             CONFIG_PACKAGE_adguardhome CONFIG_PACKAGE_adblock \
             CONFIG_PACKAGE_transmission-daemon CONFIG_PACKAGE_luci-app-transmission \
-            CONFIG_PACKAGE_samba4-server CONFIG_PACKAGE_luci-app-samba4; do
+            CONFIG_PACKAGE_samba4-server CONFIG_PACKAGE_luci-app-samba4 \
+            CONFIG_PACKAGE_jdcloud-be6500-tools; do
             grep -q "^${sym}=y" .config \
               || { echo "ERROR: requested package not selected: $sym"; grep -i "$sym" .config || true; exit 1; }
           done
@@ -419,6 +459,8 @@ jobs:
           # API2 bundle ath12k/QCN9274/hw2.0/{firmware-2.bin,board-2.bin}.
           # If ANY of these blobs is missing the radio never registers and the
           # device reports "no wireless radio device found".
+          # board.bin next to board-2.bin is the API1 fallback blob
+          # (ATH12K_DEFAULT_BOARD_FILE), used only if the API2 lookup fails.
           ROOT=$(ls -d build_dir/target-*/root-qualcommbe 2>/dev/null | head -n1)
           echo "ROOT=$ROOT"
           test -n "$ROOT" || { echo "ERROR: rootfs dir not found"; exit 1; }
@@ -482,6 +524,8 @@ jobs:
           [ "$RC" = "0" ] || { echo "ERROR: WLAN firmware incomplete"; exit 1; }
           grep -q 'ath12k' /tmp/wlan/modules.txt \
             || { echo "ERROR: ath12k kernel module missing from the image"; exit 1; }
+          [ -x "$ROOT/usr/bin/wlan-check" ] \
+            || { echo "ERROR: /usr/bin/wlan-check diagnostics helper missing from the image"; exit 1; }
           echo "==== WLAN firmware complete ===="
 
       - name: Collect artifacts
@@ -523,6 +567,9 @@ jobs:
               Services -> SMB (or via /etc/init.d/samba4).
             - FanchmWrt's own behaviour management (fwx app filter suite) is
               included; OpenAppFilter/OAF is deliberately NOT added.
+            - On-device WLAN diagnostics: `/usr/bin/wlan-check` prints the
+              ath12k module state, the firmware blobs in the rootfs, the
+              relevant kernel log lines and the network interfaces.
 
             HOW TO FLASH (read this, it matters):
             - `*-initramfs-uImage.itb` is a FIT image meant for RAM boot.
@@ -545,16 +592,21 @@ jobs:
               radio (17cb:1109) loads ath12k/QCN9274/hw2.0/firmware-2.bin.
               If any of those blobs is missing the radio never registers and
               the device reports "no wireless radio device found".
-            - ath12k is loaded with `cold_boot_cal=0` (the board has no usable
-              cold-boot calibration area) and the OEM API1 board blob is
-              exposed as board.bin next to board-2.bin.
+            - Next to the API2 container board-2.bin the OEM API1 board blob
+              is installed as board.bin. ath12k only falls back to it when
+              the board-2.bin lookup fails (ATH12K_DEFAULT_BOARD_FILE), so
+              it is a safety net, not a replacement.
+            - No `cold_boot_cal` module option is set: that knob only exists
+              in the QSDK ath12k driver. The mainline 6.18 ath12k used here
+              takes the calibration straight from board-2.bin.
             - `wlan-firmware-tree.txt`, `wlan-board-data-provenance.txt` and
               `wlan-kernel-modules.txt` in this release list the exact blobs
               shipped in the image and which board-2.bin was overridden by
               the per-device ipq-wifi package.
-            - To check the radio on the device: `dmesg | grep -i ath12k`
-              (expect "ath12k ... firmware loaded" / "MHI device registered")
-              and `ip -br link show` (expect wlan0/wlan1).
+            - To check the radio on the device, run `wlan-check` and paste
+              the output back. It shows `dmesg | grep -i ath12k` (expect
+              "firmware loaded" / "MHI device registered"), the firmware
+              blobs and `ip -br link` (expect wlan0/wlan1).
 
             WARNING: test the initramfs .itb from RAM first. Do not write eMMC
             until Ethernet, Wi-Fi, reboot and recovery are verified. Flashing
