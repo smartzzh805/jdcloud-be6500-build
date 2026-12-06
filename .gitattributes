@@ -1,0 +1,7 @@
+# The GitHub Actions workflow must keep LF line endings: the runner's
+# bash interpreter chokes on CRLF inside the `run:` blocks, and the file
+# is parsed as YAML by the workflow engine.
+.github/workflows/*.yml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf

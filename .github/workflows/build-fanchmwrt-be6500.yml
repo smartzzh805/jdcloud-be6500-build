@@ -112,6 +112,31 @@ jobs:
           cp viking/package/firmware/ipq-wifi/Makefile src/package/firmware/ipq-wifi/Makefile
           cp viking/package/firmware/linux-firmware/qca_ath12k.mk src/package/firmware/linux-firmware/qca_ath12k.mk
 
+          # 3a. The device specific board data (board-2.bin).
+          #     ipq-wifi's Package/<dev>/install-overlay hook is
+          #         $$(foreach F,$$(wildcard $$(PKG_BUILD_DIR)/board-<dev>.*), ...)
+          #     i.e. it picks the board blobs up from $(PKG_BUILD_DIR), and
+          #     OpenWrt only puts them there by copying package/firmware/
+          #     ipq-wifi/src/* into the build dir. Copying just the Makefile
+          #     therefore builds an EMPTY ipq-wifi-jdcloud_re-cs-06 package:
+          #     the wildcard matches nothing, no board-2.bin is installed and
+          #     the generic ddwrt blob stays in the image.
+          #     That is fatal: ath12k looks the board data up by board name
+          #     ("bus=ahb,qmi-chip-id=0,qmi-board-id=22" for the SoC radio,
+          #     "bus=pci,qmi-chip-id=0,qmi-board-id=2" for the QCN9274), and
+          #     the board id is board specific - the generic ddwrt blob
+          #     carries a different one, so no IE matches, the radio never
+          #     registers and LuCI reports "no wireless radio device found".
+          rm -rf src/package/firmware/ipq-wifi/src
+          mkdir -p src/package/firmware/ipq-wifi/src
+          cp viking/package/firmware/ipq-wifi/src/board-jdcloud_re-cs-06.* \
+             src/package/firmware/ipq-wifi/src/
+          ls -1 src/package/firmware/ipq-wifi/src/ | sed 's/^/  board data: /'
+          test -f src/package/firmware/ipq-wifi/src/board-jdcloud_re-cs-06.ipq5332 \
+            || { echo "ERROR: ipq-wifi IPQ5332 board data not ported"; exit 1; }
+          test -f src/package/firmware/ipq-wifi/src/board-jdcloud_re-cs-06.qcn9274 \
+            || { echo "ERROR: ipq-wifi QCN9274 board data not ported"; exit 1; }
+
           # 3b. WLAN firmware for IPQ5332 / QCN9274 (ath12k).
           #     The board DTS (ipq5332-common-wifi.dtsi) loads the WLAN
           #     subsystem firmware from
@@ -520,6 +545,72 @@ jobs:
           done
 
           cat /tmp/wlan/provenance.txt 2>/dev/null || true
+
+          # ---- board data must be the DEVICE specific one ----------------
+          # ath12k resolves the board data by board name, and the name
+          # embeds a board id that is specific to the PCB:
+          #     SoC radio   (AHB)  : bus=ahb,qmi-chip-id=0,qmi-board-id=22
+          #     PCIe radio QCN9274 : bus=pci,qmi-chip-id=0,qmi-board-id=2
+          # The generic ddwrt board-2.bin carries a DIFFERENT board id, so
+          # the lookup misses, no IE matches, the radio never registers and
+          # LuCI reports "no wireless radio device found".
+          #
+          # The device specific blobs come from package/firmware/ipq-wifi/src
+          # (board-jdcloud_re-cs-06.ipq5332 / .qcn9274) and are installed by
+          # the ipq-wifi-jdcloud_re-cs-06 package as an overlay. If that
+          # package ends up empty (e.g. the src/ directory was not ported),
+          # the image silently falls back to the generic blob - which is
+          # exactly what happened in run #19. Hard fail instead.
+          echo "==== device specific board data ===="
+          check_board() {
+            rel="$1"; expect="$2"; src_board="$3"
+            img="$ROOT/lib/firmware/ath12k/$rel/board-2.bin"
+            if [ ! -e "$img" ]; then
+              echo "MISSING board data: $rel/board-2.bin"
+              RC=1
+              return
+            fi
+            if ! grep -qa "$expect" "$img"; then
+              echo "WRONG BOARD DATA: $rel/board-2.bin does not contain '$expect'"
+              echo "  (the generic blob is installed instead of the RE-CS-06 one)"
+              RC=1
+              return
+            fi
+            echo "OK      $rel/board-2.bin carries '$expect'"
+            if [ -n "$src_board" ] && [ -e "$src_board" ]; then
+              i=$(md5sum "$img" | cut -d' ' -f1)
+              s=$(md5sum "$src_board" | cut -d' ' -f1)
+              if [ "$i" = "$s" ]; then
+                echo "ERROR: $rel/board-2.bin is byte-identical to the generic blob"
+                RC=1
+              else
+                echo "OK      $rel/board-2.bin is the device specific blob"
+              fi
+            fi
+          }
+          check_board "IPQ5332/hw1.0" "bus=ahb,qmi-chip-id=0,qmi-board-id=22" \
+                      "$SRC/IPQ5332/hw1.0/board-2.bin"
+          check_board "QCN9274/hw2.0" "bus=pci,qmi-chip-id=0,qmi-board-id=2" \
+                      "$SRC/QCN9274/hw2.0/board-2.bin"
+          check_board "QCN9274/hw1.0" "bus=pci,qmi-chip-id=0,qmi-board-id=2" \
+                      "$SRC/QCN9274/hw1.0/board-2.bin"
+
+          # The WLAN subsystem firmware is loaded by the q6v5_wcss remoteproc
+          # (compatible "qcom,ipq5332-wcss-sec-pil"), which requests the
+          # file named by the DTS "firmware-name" property. The viking DTS
+          # points it at the .mdt variant, so that file must exist.
+          echo "==== remoteproc WLAN firmware names ===="
+          for f in \
+            lib/firmware/ath12k/IPQ5332/hw1.0/q6_fw0.mdt \
+            lib/firmware/ath12k/IPQ5332/hw1.0/q6_fw1.mdt \
+            lib/firmware/ath12k/IPQ5332/hw1.0/iu_fw.mdt ; do
+            if [ -e "$ROOT/$f" ]; then
+              echo "OK      remoteproc firmware $f"
+            else
+              echo "MISSING remoteproc firmware $f"
+              RC=1
+            fi
+          done
 
           [ "$RC" = "0" ] || { echo "ERROR: WLAN firmware incomplete"; exit 1; }
           grep -q 'ath12k' /tmp/wlan/modules.txt \
