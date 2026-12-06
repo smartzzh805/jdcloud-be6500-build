@@ -158,6 +158,30 @@ jobs:
             src/target/linux/qualcommbe/ipq53xx/target.mk \
             || { echo "ERROR: subtarget does not request IPQ5332 WLAN firmware"; exit 1; }
 
+          # 3c. The ath12k DRIVER patches matter just as much as the firmware.
+          #     FanchmWrt snapshot ships only 7 older ath12k patches and an
+          #     ath.mk that never enables CPTCFG_ATH12K_AHB / ATH12K_PPE_DS_SUPPORT.
+          #     VIKINGYFY ships the full ~70 patch series for this exact board,
+          #     including:
+          #       106-wifi-ath12k-update-IPQ5332-BDF-address-offset.patch
+          #       309-ath12k-allow-ahb-firmware-names-from-dt.patch
+          #       314-ath12k-allow-ahb-api1-in-multi-device-mlo.patch
+          #       711-wifi-ath12k-fix-msi-desc-lookup-with-pci-irq-vector.patch
+          #     Run #20 had all the firmware blobs but still stopped right after
+          #     "MSI vectors: 16" with no wlan phy - exactly what the missing
+          #     backports patches explain. Replace the whole mac80211/backports
+          #     package so the patch set, Makefile and ath.mk stay consistent.
+          rm -rf src/package/kernel/mac80211
+          cp -a viking/package/kernel/mac80211 src/package/kernel/mac80211
+          test -f src/package/kernel/mac80211/ath.mk \
+            || { echo "ERROR: VIKINGYFY mac80211 package not ported"; exit 1; }
+          grep -q 'ATH12K_AHB' src/package/kernel/mac80211/ath.mk \
+            || { echo "ERROR: ath.mk does not enable AHB radios"; exit 1; }
+          test -f src/package/kernel/mac80211/patches/ath12k/711-wifi-ath12k-fix-msi-desc-lookup-with-pci-irq-vector.patch \
+            || { echo "ERROR: VIKINGYFY ath12k MSI fix patch missing"; exit 1; }
+          echo "==== VIKINGYFY ath12k patches ===="
+          ls -1 src/package/kernel/mac80211/patches/ath12k/ | wc -l
+
           # 4. Keep DEFAULT_PACKAGES limited to what FanchmWrt/OpenWrt feeds provide
           python3 - <<'PY'
           from pathlib import Path
@@ -612,6 +636,28 @@ jobs:
             fi
           done
 
+          # The VIKINGYFY ath12k patch set is only useful if the backports
+          # build actually enables the RE-CS-06 features. Run #20 proved that
+          # blobs + board data alone are not enough: the PCI probe stopped at
+          # "MSI vectors: 16" and no wlan phy was created.
+          echo "==== ath12k backports feature flags ===="
+          BCFG=$(find build_dir -type f -path '*backports-7.2/.config' 2>/dev/null | head -n1)
+          if [ -z "$BCFG" ]; then
+            echo "MISSING backports-7.2/.config"
+            RC=1
+          else
+            echo "backports config: $BCFG"
+            for sym in CPTCFG_ATH12K=y CPTCFG_ATH12K_AHB=y \
+                       CPTCFG_ATH12K_PPE_DS_SUPPORT=y CPTCFG_ATH12K_COREDUMP=y; do
+              if grep -q "^$sym" "$BCFG"; then
+                echo "OK      $sym"
+              else
+                echo "MISSING $sym"
+                RC=1
+              fi
+            done
+          fi
+
           [ "$RC" = "0" ] || { echo "ERROR: WLAN firmware incomplete"; exit 1; }
           grep -q 'ath12k' /tmp/wlan/modules.txt \
             || { echo "ERROR: ath12k kernel module missing from the image"; exit 1; }
@@ -645,7 +691,9 @@ jobs:
 
             Base: fanchmwrt/fanchmwrt-snapshot @ fanchmwrt-26.11 (kernel 6.18)
             Device support ported from VIKINGYFY/immortalwrt @ owrt:
-            ipq53xx subtarget, RE-CS-06 DTS, QCA8386 DSA, PPE, ath12k board data.
+            ipq53xx subtarget, RE-CS-06 DTS, QCA8386 DSA, PPE, ath12k board data,
+            and the full VIKINGYFY mac80211/backports ath12k patch set (AHB
+            radios, IPQ5332 BDF offsets, PCI MSI descriptor lookup, MLO).
 
             Added features:
             - IPTV: udpxy (multicast-to-unicast) + igmpproxy + LuCI app
