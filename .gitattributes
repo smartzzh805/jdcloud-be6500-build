@@ -5,3 +5,10 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 *.sh text eol=lf
+
+# The overlay helpers are shell scripts without a .sh suffix.  A CRLF in
+# "#!/bin/sh" makes the kernel look for "/bin/sh\r" and the script dies with
+# "not found" on the device.
+overlays/** text eol=lf
+*.mk text eol=lf
+Makefile text eol=lf
