@@ -1,0 +1,35 @@
+#!/bin/sh
+# First-boot safety net for the persistent writable overlay.
+#
+# The image ships mkf2fs + kmod-fs-f2fs, so fstools creates the overlay
+# (the tail of the rootfs partition, exposed through a loop device) on its
+# own and /overlay is persistent from the very first boot.
+#
+# This script only acts when that did NOT happen - e.g. on a device that was
+# upgraded from an older image without f2fs-tools, where fstools tried to
+# format the overlay with mkfs.f2fs, failed and fell back to a tmpfs overlay.
+# In that case it creates the overlay filesystem explicitly and reboots once
+# so that fstools mounts it.
+#
+# It removes itself BEFORE rebooting, so a failing repair can never turn
+# into a boot loop.
+
+[ -x /sbin/be6500-overlay-fix ] || exit 0
+
+FT="$(awk '$2 == "/overlay" { print $3; exit }' /proc/mounts 2>/dev/null)"
+[ "$FT" = "tmpfs" ] || exit 0
+
+echo "be6500-overlay: /overlay is tmpfs - the configuration would not survive a reboot"
+
+if /sbin/be6500-overlay-fix repair >/tmp/be6500-overlay-repair.log 2>&1; then
+	echo "be6500-overlay: overlay created, rebooting so fstools can mount it"
+	tail -n 12 /tmp/be6500-overlay-repair.log
+	rm -f "$0"
+	reboot
+else
+	echo "be6500-overlay: repair failed - see /tmp/be6500-overlay-repair.log"
+	echo "be6500-overlay: run 'be6500-overlay-fix status' for details"
+	tail -n 12 /tmp/be6500-overlay-repair.log
+fi
+
+exit 0
