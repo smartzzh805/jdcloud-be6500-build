@@ -183,22 +183,53 @@ jobs:
           ls -1 src/package/kernel/mac80211/patches/ath12k/ | wc -l
 
           # 4. Keep DEFAULT_PACKAGES limited to what FanchmWrt/OpenWrt feeds provide
+          #
+          #    PERSISTENT OVERLAY (run #22 was broken here):
+          #    fstools keeps the writable overlay in the TAIL of the rootfs
+          #    partition - the rootdisk driver reads the squashfs superblock,
+          #    rounds bytes_used up to 64 KiB and exposes the rest of the same
+          #    partition as a loop device.  When that area is empty fstools
+          #    formats it, and its rule is
+          #        use_f2fs():  free space > 100 MiB -> mkfs.f2fs
+          #    The RE-CS-06 rootfs partition is 243 MiB with a ~39 MiB
+          #    squashfs, so ~204 MiB are left and fstools asks for mkfs.f2fs.
+          #    Images without f2fs-tools failed that format, fstools fell back
+          #    to a tmpfs overlay and EVERY configuration change was lost on
+          #    reboot.  mkf2fs provides /usr/sbin/mkfs.f2fs and kmod-fs-f2fs
+          #    provides the filesystem module, so fstools can now create and
+          #    mount the overlay on its own.
+          if [ -f src/package/utils/f2fs-tools/Makefile ]; then
+            export F2FS_PKGS="mkf2fs kmod-fs-f2fs"
+            echo "==== f2fs tooling present -> $F2FS_PKGS ===="
+          else
+            export F2FS_PKGS=""
+            echo "==== WARNING: f2fs-tools missing from this tree ===="
+            echo "     the overlay will fall back to ext4 (e2fsprogs)"
+          fi
           python3 - <<'PY'
+          import os
           from pathlib import Path
           p = Path('src/target/linux/qualcommbe/Makefile')
           s = p.read_text()
           start = s.index('DEFAULT_PACKAGES +=')
           end = s.index('$(eval $(call BuildTarget))')
-          blocks = '''DEFAULT_PACKAGES += \
-          kmod-usb3 kmod-usb-dwc3 kmod-usb-dwc3-qcom \
-          kmod-leds-gpio kmod-gpio-button-hotplug \
-          kmod-ath12k ath12k-firmware-ipq5332-ddwrt ath12k-firmware-qcn9274-ddwrt \
-          kmod-qcom-ppe \
-          wpad-basic-mbedtls uboot-envtools \
-          e2fsprogs kmod-fs-ext4 losetup parted
-
-          '''
+          pkgs = [
+              'kmod-usb3', 'kmod-usb-dwc3', 'kmod-usb-dwc3-qcom',
+              'kmod-leds-gpio', 'kmod-gpio-button-hotplug',
+              'kmod-ath12k', 'ath12k-firmware-ipq5332-ddwrt',
+              'ath12k-firmware-qcn9274-ddwrt',
+              'kmod-qcom-ppe',
+              'wpad-basic-mbedtls', 'uboot-envtools',
+              'e2fsprogs', 'kmod-fs-ext4', 'losetup',
+          ]
+          pkgs += [x for x in os.environ.get('F2FS_PKGS', '').split() if x]
+          lines = ['DEFAULT_PACKAGES += \\']
+          for i, name in enumerate(pkgs):
+              lines.append('  ' + name + (' \\' if i < len(pkgs) - 1 else ''))
+          blocks = '\n'.join(lines) + '\n\n'
           p.write_text(s[:start] + blocks + s[end:])
+          print('==== DEFAULT_PACKAGES ====')
+          print(blocks)
           PY
 
           # 5. Device profile: keep the device specific board data
@@ -291,13 +322,17 @@ jobs:
           echo "==== diagnostics package ===="
           ls -l package/utils/jdcloud-be6500-tools package/utils/jdcloud-be6500-tools/files
 
-          # 2b) Persistent-overlay preparation tool. Provides
-          #     /sbin/be6500-overlay-prepare (GPT check + ext4 format of the
-          #     be6500_overlay partition) and a preinit self-check that warns
-          #     when /overlay falls back to tmpfs (config would not persist).
+          # 2b) Persistent-overlay repair tool. Provides
+          #     /sbin/be6500-overlay-fix, which recreates the overlay
+          #     filesystem in the tail of the rootfs partition (exactly where
+          #     fstools' rootdisk driver looks for it) and a first-boot
+          #     safety net that does the same automatically when /overlay
+          #     fell back to tmpfs.
           cp -a ../recipes/overlays/be6500-overlay package/utils/
-          test -f package/utils/be6500-overlay/files/be6500-overlay-prepare \
+          test -f package/utils/be6500-overlay/files/be6500-overlay-fix \
             || { echo "ERROR: be6500-overlay helper not found"; exit 1; }
+          test -f package/utils/be6500-overlay/files/99-be6500-overlay \
+            || { echo "ERROR: be6500-overlay first-boot safety net not found"; exit 1; }
           echo "==== overlay helper package ===="
           ls -l package/utils/be6500-overlay package/utils/be6500-overlay/files
 
@@ -679,6 +714,77 @@ jobs:
           [ -x "$ROOT/usr/bin/wlan-check" ] \
             || { echo "ERROR: /usr/bin/wlan-check diagnostics helper missing from the image"; exit 1; }
           echo "==== WLAN firmware complete ===="
+
+      - name: Verify persistent overlay capability
+        run: |
+          cd src
+          # Run #22 shipped a firmware that booted fine but could not save a
+          # single configuration change.  Reason (verified against the
+          # upstream fstools sources used by this tree):
+          #
+          #   fstools rootdisk driver -> overlay = tail of the rootfs
+          #   partition, exposed through a loop device.
+          #   use_f2fs() picks mkfs.f2fs when more than 100 MiB are left
+          #   (204 MiB here).  Without mkfs.f2fs in the image the format
+          #   fails -> "no usable overlay filesystem found, using tmpfs
+          #   overlay" -> every /etc/config change is lost on reboot.
+          #
+          # The image MUST therefore contain a usable mkfs.* for the overlay
+          # area, the matching kernel module, and the repair helper.
+          ROOT=$(ls -d build_dir/target-*/root-qualcommbe 2>/dev/null | head -n1)
+          echo "ROOT=$ROOT"
+          test -n "$ROOT" || { echo "ERROR: rootfs dir not found"; exit 1; }
+          RC=0
+
+          echo "==== overlay formatting tools ===="
+          HAVE_F2FS=n
+          HAVE_EXT4=n
+          for f in usr/sbin/mkfs.f2fs usr/sbin/mkfs.ext4 usr/sbin/mke2fs \
+                   usr/sbin/losetup; do
+            if [ -x "$ROOT/$f" ]; then
+              echo "OK      $f"
+              case "$f" in
+                usr/sbin/mkfs.f2fs) HAVE_F2FS=y ;;
+                usr/sbin/mkfs.ext4|usr/sbin/mke2fs) HAVE_EXT4=y ;;
+              esac
+            else
+              echo "MISSING $f"
+            fi
+          done
+          if [ "$HAVE_F2FS" = "n" ] && [ "$HAVE_EXT4" = "n" ]; then
+            echo "ERROR: no mkfs tool for the overlay - configuration would be lost"
+            RC=1
+          fi
+
+          echo "==== overlay filesystem kernel modules ===="
+          ( cd "$ROOT" && find . \( -name 'f2fs.ko*' -o -name 'ext4.ko*' \) \
+              -printf '%10s %p\n' 2>/dev/null | sort ) | tee /tmp/overlay-mods.txt
+          if [ "$HAVE_F2FS" = "y" ] && ! grep -q 'f2fs\.ko' /tmp/overlay-mods.txt; then
+            echo "ERROR: mkfs.f2fs present but the f2fs kernel module is missing"
+            RC=1
+          fi
+          if [ "$HAVE_EXT4" = "y" ] && ! grep -q 'ext4\.ko' /tmp/overlay-mods.txt; then
+            echo "ERROR: mkfs.ext4 present but the ext4 kernel module is missing"
+            RC=1
+          fi
+
+          echo "==== overlay repair helper ====="
+          for f in sbin/be6500-overlay-fix etc/uci-defaults/99-be6500-overlay; do
+            if [ -x "$ROOT/$f" ]; then
+              echo "OK      $f"
+            else
+              echo "MISSING $f"
+              RC=1
+            fi
+          done
+          if [ -x "$ROOT/sbin/be6500-overlay-fix" ]; then
+            sh -n "$ROOT/sbin/be6500-overlay-fix" \
+              && echo "OK      be6500-overlay-fix passes 'sh -n'" \
+              || { echo "ERROR: be6500-overlay-fix has a syntax error"; RC=1; }
+          fi
+
+          [ "$RC" = "0" ] || { echo "ERROR: persistent overlay support incomplete"; exit 1; }
+          echo "==== persistent overlay support complete ===="
 
       - name: Collect artifacts
         run: |
