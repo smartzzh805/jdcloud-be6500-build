@@ -1,0 +1,242 @@
+#!/bin/sh
+# ---------------------------------------------------------------------------
+# be6500-overlay-fix - persistent overlay repair tool for the
+# JDCloud ZhaoYun BE6500 (RE-CS-06 / IPQ5322).
+#
+# WHY THIS TOOL EXISTS
+#   fstools' mount_root does NOT need a separate "rootfs_data" partition on
+#   this board.  It uses the "rootdisk" driver, which:
+#     1. reads the squashfs superblock of the rootfs partition,
+#     2. takes bytes_used, rounds it up to a 64 KiB boundary,
+#     3. exposes the REST of that same partition as a loop device
+#        (/dev/loopN) and uses it as the writable overlay.
+#   If that area carries no filesystem yet, fstools formats it:
+#       use_f2fs():  (partition size - offset) > 100 MiB  ->  mkfs.f2fs
+#                                                            else mkfs.ext4
+#   On the RE-CS-06 the rootfs partition is 498722 sectors (243 MiB) and the
+#   squashfs uses ~38.9 MiB, so ~204 MiB are left -> fstools asks for
+#   mkfs.f2fs.  An image that does not ship mkfs.f2fs therefore fails the
+#   format, fstools logs
+#       "no usable overlay filesystem found, using tmpfs overlay"
+#   and every /etc/config change is silently lost on reboot.
+#
+#   This tool creates that overlay filesystem explicitly, at exactly the
+#   offset fstools looks at.  No GPT change, no new partition, no risk to
+#   the rest of the eMMC.  After the next reboot fstools finds a valid
+#   filesystem there and mounts it read-write -> configuration persists.
+#
+# USAGE
+#   be6500-overlay-fix status     diagnose only (no writes)
+#   be6500-overlay-fix backup     write /tmp/be6500-backup.tar.gz
+#   be6500-overlay-fix repair     create the overlay filesystem
+#   be6500-overlay-fix repair --reboot   ... and reboot afterwards
+#
+# Written for busybox ash: no bashisms, no GNU-only dd options.
+# ---------------------------------------------------------------------------
+
+MODE="${1:-status}"
+REBOOT=0
+[ "$2" = "--reboot" ] && REBOOT=1
+
+ALIGN=65536            # ROOTDEV_OVERLAY_ALIGN in fstools/libfstools/rootdisk.c
+SQUASHFS_BYTES_USED=40 # offset of squashfs superblock .bytes_used (u64 LE)
+F2FS_MAGIC_OFF=0x400   # fstools/libfstools/common.c: block_file_identify()
+EXT4_MAGIC_OFF=0x438
+
+say()  { echo "$*"; }
+warn() { echo "WARN: $*" >&2; }
+die()  { echo "ERROR: $*" >&2; exit 1; }
+
+# --- read LEN bytes at a byte OFFSET -------------------------------------
+# dd with bs=1 would issue one syscall per byte (40 million reads for the
+# overlay area), so the block is fetched with a big block size first and the
+# remainder is skipped inside that single block.
+read_at() { # dev offset len
+	dd if="$1" bs=4096 skip=$(( $2 / 4096 )) count=1 2>/dev/null |
+	dd bs=1 skip=$(( $2 % 4096 )) count="$3" 2>/dev/null
+}
+
+# --- same, as a lowercase hex string ------------------------------------
+hex_at_hexdump() { # dev offset len
+	read_at "$1" "$2" "$3" |
+	hexdump -v -n "$3" 2>/dev/null |
+	awk '{ for (i = 2; i <= NF; i++)
+			if ($i ~ /^[0-9a-fA-F][0-9a-fA-F]$/) printf "%s", tolower($i) }'
+}
+
+# --- fallback when hexdump is unavailable -------------------------------
+hex_at_od() { # dev offset len
+	read_at "$1" "$2" "$3" |
+	od -tx1 2>/dev/null |
+	awk '{ for (i = 2; i <= NF; i++)
+			if ($i ~ /^[0-9a-fA-F][0-9a-fA-F]$/) printf "%s", tolower($i) }'
+}
+
+hex_at() { # dev offset len
+	h="$(hex_at_hexdump "$1" "$2" "$3")"
+	[ -n "$h" ] || h="$(hex_at_od "$1" "$2" "$3")"
+	echo "$h"
+}
+
+# --- little endian 64 bit -> decimal ------------------------------------
+le64() { # hex string
+	echo "$1" | awk '
+	function hb(s,   i, c, d, v) {
+		v = 0
+		for (i = 1; i <= length(s); i++) {
+			c = tolower(substr(s, i, 1))
+			d = index("0123456789abcdef", c) - 1
+			v = v * 16 + d
+		}
+		return v
+	}
+	{
+		h = $0; v = 0; w = 1
+		for (i = 1; i <= 8; i++) {
+			c = substr(h, (i - 1) * 2 + 1, 2)
+			v += hb(c) * w
+			w = w * 256
+		}
+		printf "%d\n", v
+	}'
+}
+
+# --- locate the partition that holds the squashfs rootfs -----------------
+find_rootdev() {
+	# 1) a partition whose first bytes are the squashfs magic "hsqs"
+	for p in /dev/mmcblk0p* /dev/mmcblk0 /dev/sd* /dev/mtdblock*; do
+		[ -b "$p" ] || continue
+		m="$(hex_at "$p" 0 4)"
+		[ "$m" = "68737173" ] && { echo "$p"; return 0; }
+	done
+	# 2) a partition whose GPT PARTNAME is "rootfs"
+	for u in /sys/class/block/*/uevent; do
+		[ -f "$u" ] || continue
+		if grep -q '^PARTNAME=rootfs$' "$u" 2>/dev/null; then
+			d="/dev/$(basename "$(dirname "$u")")"
+			[ -b "$d" ] && { echo "$d"; return 0; }
+		fi
+	done
+	# 3) whatever /proc/mounts reports for /
+	d="$(awk '$2 == "/" { print $1; exit }' /proc/mounts)"
+	case "$d" in
+		/dev/*) [ -b "$d" ] && { echo "$d"; return 0; } ;;
+	esac
+	return 1
+}
+
+# --- what fstools would find at the overlay offset ----------------------
+overlay_fstype() { # dev offset
+	f2="$(hex_at "$1" $(( $2 + F2FS_MAGIC_OFF )) 4)"
+	[ "$f2" = "1020f5f2" ] && { echo f2fs; return; }
+	e4="$(hex_at "$1" $(( $2 + EXT4_MAGIC_OFF )) 2)"
+	[ "$e4" = "53ef" ] && { echo ext4; return; }
+	echo none
+}
+
+# =========================================================================
+case "$MODE" in
+status|repair|backup) ;;
+*) die "usage: $0 status|backup|repair [--reboot]" ;;
+esac
+
+say "=============================================================="
+say " BE6500 persistent overlay diagnostics"
+say "=============================================================="
+say "kernel cmdline  : $(cat /proc/cmdline 2>/dev/null)"
+ovl="$(awk '$2 == "/overlay" { print $3; exit }' /proc/mounts)"
+say "current /overlay: ${ovl:-<not mounted>}"
+
+if grep -q 'fstools_overlay_name=' /proc/cmdline 2>/dev/null; then
+	nm="$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^fstools_overlay_name=//p')"
+	if [ "$nm" != "rootfs_data" ]; then
+		warn "fstools is told to use volume '$nm' instead of 'rootfs_data'."
+		warn "This tool can only repair the rootdisk (rootfs_data) overlay."
+	fi
+fi
+
+ROOTDEV="$(find_rootdev)" || die "cannot locate the rootfs partition (squashfs 'hsqs' not found)"
+say "rootfs device   : $ROOTDEV"
+
+SECT="$(cat "/sys/class/block/$(basename "$ROOTDEV")/size" 2>/dev/null)"
+[ -n "$SECT" ] || die "cannot read partition size"
+TOTAL=$(( SECT * 512 ))
+
+HEXBU="$(hex_at "$ROOTDEV" $SQUASHFS_BYTES_USED 8)"
+[ ${#HEXBU} -eq 16 ] || die "cannot read squashfs bytes_used (got '$HEXBU')"
+BU="$(le64 "$HEXBU")"
+OFFSET=$(( (BU + ALIGN - 1) / ALIGN * ALIGN ))
+FREE=$(( TOTAL - OFFSET ))
+
+say "squashfs used   : $BU bytes"
+say "overlay offset  : $OFFSET bytes (64 KiB aligned, as fstools computes it)"
+say "overlay space   : $FREE bytes ($(( FREE / 1024 / 1024 )) MiB)"
+say "overlay fstype  : $(overlay_fstype "$ROOTDEV" "$OFFSET")"
+
+case "$MODE" in
+backup)
+	say "---- creating configuration backup ----"
+	sysupgrade -b /tmp/be6500-backup.tar.gz || die "sysupgrade -b failed"
+	ls -l /tmp/be6500-backup.tar.gz
+	say "DOWNLOAD /tmp/be6500-backup.tar.gz TO YOUR PC BEFORE REBOOTING."
+	exit 0
+	;;
+esac
+
+if [ "$(overlay_fstype "$ROOTDEV" "$OFFSET")" != "none" ]; then
+	say "RESULT: an overlay filesystem already exists - nothing to repair."
+	exit 0
+fi
+
+say "mkfs.f2fs       : $(command -v mkfs.f2fs || echo 'not available')"
+say "mkfs.ext4       : $(command -v mkfs.ext4 || command -v mke2fs || echo 'not available')"
+say "losetup         : $(command -v losetup || echo 'not available')"
+
+[ "$MODE" = "status" ] && exit 0
+
+# ---- repair ------------------------------------------------------------
+say ""
+say "---- creating the overlay filesystem ----"
+if command -v mkfs.ext4 >/dev/null 2>&1; then
+	FSTYPE=ext4
+	FORMAT="mkfs.ext4 -q -F -L rootfs_data"
+elif command -v mke2fs >/dev/null 2>&1; then
+	FSTYPE=ext4
+	FORMAT="mke2fs -q -F -t ext4 -L rootfs_data"
+elif command -v mkfs.f2fs >/dev/null 2>&1; then
+	FSTYPE=f2fs
+	FORMAT="mkfs.f2fs -q -f -l rootfs_data"
+else
+	die "neither mkfs.ext4/mke2fs nor mkfs.f2fs is available in this image"
+fi
+say "formatting as   : $FSTYPE"
+
+LOOP="$(losetup -f 2>/dev/null)"
+[ -n "$LOOP" ] || die "no free loop device available"
+say "loop device     : $LOOP (offset $OFFSET on $ROOTDEV)"
+
+losetup -o "$OFFSET" "$LOOP" "$ROOTDEV" || die "losetup failed"
+# shellcheck disable=SC2086
+$FORMAT "$LOOP" || { losetup -d "$LOOP" 2>/dev/null; die "format failed"; }
+losetup -d "$LOOP" 2>/dev/null
+
+DET="$(overlay_fstype "$ROOTDEV" "$OFFSET")"
+[ "$DET" = "$FSTYPE" ] || die "verification failed (detected '$DET')"
+say "OK: overlay filesystem ($FSTYPE) created at offset $OFFSET"
+
+say ""
+say "=============================================================="
+say " The persistent overlay is now in place."
+say " 1. download /tmp/be6500-backup.tar.gz (if you have not yet)"
+say " 2. reboot:  reboot"
+say " 3. after reboot check:  mount | grep overlay"
+say "    it must show ext4/f2fs - NOT tmpfs"
+say " 4. restore your settings:"
+say "       sysupgrade -r /tmp/be6500-backup.tar.gz"
+say "=============================================================="
+
+if [ "$REBOOT" = "1" ]; then
+	say "rebooting in 5 seconds (Ctrl-C to abort) ..."
+	sleep 5
+	reboot
+fi
