@@ -315,8 +315,19 @@ jobs:
           # ------------------------------------------------------------------
           # 2) On-device diagnostics helper: /usr/bin/wlan-check
           # ------------------------------------------------------------------
+          # NOTE on the copy layout: `cp -a SRC DEST/` copies into DEST
+          # under the basename of SRC, but only when that target does not
+          # exist yet.  If it does exist the result is the nested
+          # DEST/SRC/SRC path and the files end up one level too deep.
+          # To make the layout independent of the pre-existing state, the
+          # target is removed first and the payload is copied explicitly.
           mkdir -p package/utils
-          cp -a ../recipes/overlays/jdcloud-be6500-tools package/utils/
+          rm -rf package/utils/jdcloud-be6500-tools
+          mkdir -p package/utils/jdcloud-be6500-tools/files
+          cp -a ../recipes/overlays/jdcloud-be6500-tools/Makefile \
+             package/utils/jdcloud-be6500-tools/Makefile
+          cp -a ../recipes/overlays/jdcloud-be6500-tools/files/. \
+             package/utils/jdcloud-be6500-tools/files/
           test -f package/utils/jdcloud-be6500-tools/files/wlan-check \
             || { echo "ERROR: wlan-check helper not found"; exit 1; }
           echo "==== diagnostics package ===="
@@ -328,7 +339,17 @@ jobs:
           #     fstools' rootdisk driver looks for it) and a first-boot
           #     safety net that does the same automatically when /overlay
           #     fell back to tmpfs.
-          cp -a ../recipes/overlays/be6500-overlay package/utils/
+          echo "==== overlay helper source tree ===="
+          ls -l ../recipes/overlays/be6500-overlay
+          ls -l ../recipes/overlays/be6500-overlay/files
+          rm -rf package/utils/be6500-overlay
+          mkdir -p package/utils/be6500-overlay/files
+          cp -a ../recipes/overlays/be6500-overlay/Makefile \
+             package/utils/be6500-overlay/Makefile
+          cp -a ../recipes/overlays/be6500-overlay/files/. \
+             package/utils/be6500-overlay/files/
+          echo "==== overlay helper target tree ===="
+          ls -l package/utils/be6500-overlay package/utils/be6500-overlay/files
           test -f package/utils/be6500-overlay/files/be6500-overlay-fix \
             || { echo "ERROR: be6500-overlay helper not found"; exit 1; }
           test -f package/utils/be6500-overlay/files/99-be6500-overlay \
@@ -406,7 +427,7 @@ jobs:
 
           # --- On-device WLAN diagnostics helper (/usr/bin/wlan-check) ---
           CONFIG_PACKAGE_jdcloud-be6500-tools=y
-          # --- Persistent overlay preparation (/sbin/be6500-overlay-prepare) ---
+          # --- Persistent overlay repair tool (/sbin/be6500-overlay-fix) ---
           CONFIG_PACKAGE_be6500-overlay=y
           PKGEOF
           make defconfig
@@ -843,12 +864,18 @@ jobs:
             - `*-squashfs-factory.bin` is the raw single image for eMMC
               flashing with a replacement U-Boot. Never touch ART/p17 or
               factory/p25.
-            - CONFIG persistence: if a fresh U-Boot flash leaves /overlay on
-              tmpfs, boot the initramfs .itb once and run
-              `be6500-overlay-prepare check` (then `apply` after copying the
-              GPT backup off the device) to create/format the be6500_overlay
-              partition before flashing the persistent image. Watch
-              `logread | grep be6500-overlay` at boot for the overlay state.
+            - CONFIG persistence: the writable overlay is NOT a separate
+              partition on this board. fstools keeps it in the TAIL of the
+              rootfs partition (the rootdisk driver reads the squashfs
+              superblock, rounds bytes_used up to 64 KiB and exposes the
+              rest of the same partition through a loop device). The image
+              now ships f2fs-tools (mkfs.f2fs) and ext4 tooling, so fstools
+              creates and mounts that area on the first boot by itself.
+              If /overlay still shows up as tmpfs, boot the initramfs .itb
+              once and run `be6500-overlay-fix status`, then
+              `be6500-overlay-fix repair` (add `--reboot` to restart right
+              away). Watch `logread | grep be6500-overlay` at boot for the
+              overlay state.
 
             WLAN status:
             - IPQ5332 + QCN9274 ath12k firmware (ath12k-firmware-*-ddwrt) and
