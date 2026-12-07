@@ -1,0 +1,28 @@
+#!/bin/sh
+# Read-only overlay health check. Runs after mount_root (preinit_mount_root
+# hook), so /overlay has already been decided by fstools at this point.
+# It never modifies the partition table or any configuration; its only job is
+# to make a tmpfs (non-persistent) overlay impossible to miss in the log.
+
+be6500_overlay_check() {
+	local ft
+	ft="$(awk '$2 == "/overlay" { print $3; exit }' /proc/mounts)"
+	if [ "$ft" = "tmpfs" ] || [ -z "$ft" ]; then
+		echo "------------------------------------------------------------" >&2
+		echo "BE6500 OVERLAY WARNING: /overlay is NOT persistent (${ft:-none})." >&2
+		echo "Any change to /etc/config will be LOST on reboot." >&2
+		echo "Fix: boot the initramfs image and run:" >&2
+		echo "       be6500-overlay-prepare check" >&2
+		echo "     then follow its instructions." >&2
+		echo "Relevant boot args:" >&2
+		tr ' ' '\n' < /proc/cmdline | grep -E 'root=|fstools_overlay_name=' >&2 || true
+		echo "------------------------------------------------------------" >&2
+		logger -p daemon.warn -t be6500-overlay \
+			"/overlay is tmpfs (${ft:-none}); config changes will not survive reboot"
+	else
+		logger -p daemon.info -t be6500-overlay \
+			"persistent overlay mounted: /overlay type=$ft"
+	fi
+}
+
+boot_hook_add preinit_mount_root be6500_overlay_check
