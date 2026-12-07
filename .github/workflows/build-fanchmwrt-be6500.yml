@@ -751,12 +751,26 @@ jobs:
           #   overlay" -> every /etc/config change is lost on reboot.
           #
           # The image MUST therefore contain a usable mkfs.* for the overlay
-          # area, the matching kernel module, and the repair helper.
+          # area, the matching kernel support, and the repair helper.
           ROOT=$(ls -d build_dir/target-*/root-qualcommbe 2>/dev/null | head -n1)
           echo "ROOT=$ROOT"
           test -n "$ROOT" || { echo "ERROR: rootfs dir not found"; exit 1; }
           RC=0
 
+          # fstools' use_f2fs() decides the filesystem from the FREE SPACE in
+          # the rootfs partition only - it never looks at whether the mkfs
+          # tool or the kernel support is actually there:
+          #
+          #     free = 243.6 MiB (rootfs partition) - 38.9 MiB (squashfs)
+          #          = 204.7 MiB  >  F2FS_MINSIZE (100 MiB)  ->  mkfs.f2fs
+          #
+          # So fstools runs "mkfs.f2fs" unconditionally on this board. If
+          # mkfs.f2fs is missing the format fails, volume_identify() returns
+          # FS_NONE and fstools falls back to a tmpfs overlay - which is
+          # exactly how run #22 lost every configuration change.
+          #
+          # Having mkfs.ext4 in the image does NOT rescue that: fstools never
+          # falls back to ext4 on its own.
           echo "==== overlay formatting tools ===="
           HAVE_F2FS=n
           HAVE_EXT4=n
@@ -772,22 +786,46 @@ jobs:
               echo "MISSING $f"
             fi
           done
-          if [ "$HAVE_F2FS" = "n" ] && [ "$HAVE_EXT4" = "n" ]; then
-            echo "ERROR: no mkfs tool for the overlay - configuration would be lost"
+          if [ "$HAVE_F2FS" = "n" ]; then
+            echo "ERROR: mkfs.f2fs is missing - fstools formats the overlay with"
+            echo "       mkfs.f2fs on this board (204 MiB free > 100 MiB) and"
+            echo "       would fall back to a tmpfs overlay, losing every setting"
+            RC=1
+          fi
+          if [ "$HAVE_EXT4" = "n" ]; then
+            echo "ERROR: no ext4 formatter - the overlay would have no fallback"
             RC=1
           fi
 
-          echo "==== overlay filesystem kernel modules ===="
-          ( cd "$ROOT" && find . \( -name 'f2fs.ko*' -o -name 'ext4.ko*' \) \
-              -printf '%10s %p\n' 2>/dev/null | sort ) | tee /tmp/overlay-mods.txt
-          if [ "$HAVE_F2FS" = "y" ] && ! grep -q 'f2fs\.ko' /tmp/overlay-mods.txt; then
-            echo "ERROR: mkfs.f2fs present but the f2fs kernel module is missing"
-            RC=1
-          fi
-          if [ "$HAVE_EXT4" = "y" ] && ! grep -q 'ext4\.ko' /tmp/overlay-mods.txt; then
-            echo "ERROR: mkfs.ext4 present but the ext4 kernel module is missing"
-            RC=1
-          fi
+          echo "==== overlay filesystem kernel support ===="
+          # A filesystem is usable either as a built-in (=y, no .ko file will
+          # ever exist) or as a module (=m, the .ko must be shipped).
+          # Reading the kernel .config is the only reliable way to tell the
+          # two apart - an earlier version of this gate assumed "module" and
+          # wrongly failed run #25, where F2FS is built into the kernel
+          # (CONFIG_F2FS_FS=y comes from the ipq53xx subtarget config-default)
+          # and therefore has no f2fs.ko at all.
+          KCFG=$(find build_dir -type f -path '*linux-qualcommbe_ipq53xx/linux-6.18.*/.config' 2>/dev/null | head -n1)
+          echo "KCFG=$KCFG"
+          test -n "$KCFG" || { echo "ERROR: kernel .config not found"; exit 1; }
+
+          fs_builtin() { grep -qE "^CONFIG_${1}_FS=y" "$KCFG"; }
+          fs_module() {
+            ( cd "$ROOT" && find . -name "${1}.ko*" -print -quit 2>/dev/null ) | grep -q .
+          }
+
+          for fs in F2FS EXT4; do
+            lc=$(echo "$fs" | tr 'A-Z' 'a-z')
+            if fs_builtin "$fs"; then
+              echo "OK      CONFIG_${fs}_FS=y (built into the kernel)"
+            elif fs_module "$lc"; then
+              echo "OK      CONFIG_${fs}_FS=m (module shipped in the image)"
+              ( cd "$ROOT" && find . -name "${lc}.ko*" -printf '%10s %p\n' 2>/dev/null )
+            else
+              echo "ERROR: the kernel supports neither ${fs} built-in nor as a module"
+              RC=1
+            fi
+          done
 
           echo "==== overlay repair helper ====="
           for f in sbin/be6500-overlay-fix etc/uci-defaults/99-be6500-overlay; do
