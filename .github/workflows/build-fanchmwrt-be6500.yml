@@ -189,13 +189,13 @@ jobs:
           s = p.read_text()
           start = s.index('DEFAULT_PACKAGES +=')
           end = s.index('$(eval $(call BuildTarget))')
-          blocks = '''DEFAULT_PACKAGES += \\
-          kmod-usb3 kmod-usb-dwc3 kmod-usb-dwc3-qcom \\
-          kmod-leds-gpio kmod-gpio-button-hotplug \\
-          kmod-ath12k ath12k-firmware-ipq5332-ddwrt ath12k-firmware-qcn9274-ddwrt \\
-          kmod-qcom-ppe \\
-          wpad-basic-mbedtls uboot-envtools \\
-          e2fsprogs kmod-fs-ext4 losetup
+          blocks = '''DEFAULT_PACKAGES += \
+          kmod-usb3 kmod-usb-dwc3 kmod-usb-dwc3-qcom \
+          kmod-leds-gpio kmod-gpio-button-hotplug \
+          kmod-ath12k ath12k-firmware-ipq5332-ddwrt ath12k-firmware-qcn9274-ddwrt \
+          kmod-qcom-ppe \
+          wpad-basic-mbedtls uboot-envtools \
+          e2fsprogs kmod-fs-ext4 losetup parted
 
           '''
           p.write_text(s[:start] + blocks + s[end:])
@@ -291,6 +291,16 @@ jobs:
           echo "==== diagnostics package ===="
           ls -l package/utils/jdcloud-be6500-tools package/utils/jdcloud-be6500-tools/files
 
+          # 2b) Persistent-overlay preparation tool. Provides
+          #     /sbin/be6500-overlay-prepare (GPT check + ext4 format of the
+          #     be6500_overlay partition) and a preinit self-check that warns
+          #     when /overlay falls back to tmpfs (config would not persist).
+          cp -a ../recipes/overlays/be6500-overlay package/utils/
+          test -f package/utils/be6500-overlay/files/be6500-overlay-prepare \
+            || { echo "ERROR: be6500-overlay helper not found"; exit 1; }
+          echo "==== overlay helper package ===="
+          ls -l package/utils/be6500-overlay package/utils/be6500-overlay/files
+
       - name: Update feeds
         run: |
           cd src
@@ -361,6 +371,8 @@ jobs:
 
           # --- On-device WLAN diagnostics helper (/usr/bin/wlan-check) ---
           CONFIG_PACKAGE_jdcloud-be6500-tools=y
+          # --- Persistent overlay preparation (/sbin/be6500-overlay-prepare) ---
+          CONFIG_PACKAGE_be6500-overlay=y
           PKGEOF
           make defconfig
           # Fail fast if any requested package was silently dropped by defconfig
@@ -370,7 +382,7 @@ jobs:
             CONFIG_PACKAGE_adguardhome CONFIG_PACKAGE_adblock \
             CONFIG_PACKAGE_transmission-daemon CONFIG_PACKAGE_luci-app-transmission \
             CONFIG_PACKAGE_samba4-server CONFIG_PACKAGE_luci-app-samba4 \
-            CONFIG_PACKAGE_jdcloud-be6500-tools; do
+            CONFIG_PACKAGE_jdcloud-be6500-tools CONFIG_PACKAGE_be6500-overlay; do
             grep -q "^${sym}=y" .config \
               || { echo "ERROR: requested package not selected: $sym"; grep -i "$sym" .config || true; exit 1; }
           done
@@ -577,7 +589,7 @@ jobs:
           #     PCIe radio QCN9274 : bus=pci,qmi-chip-id=0,qmi-board-id=2
           # The generic ddwrt board-2.bin carries a DIFFERENT board id, so
           # the lookup misses, no IE matches, the radio never registers and
-          # LuCI reports "no wireless radio device found".
+          # the device reports "no wireless radio device found".
           #
           # The device specific blobs come from package/firmware/ipq-wifi/src
           # (board-jdcloud_re-cs-06.ipq5332 / .qcn9274) and are installed by
@@ -725,6 +737,12 @@ jobs:
             - `*-squashfs-factory.bin` is the raw single image for eMMC
               flashing with a replacement U-Boot. Never touch ART/p17 or
               factory/p25.
+            - CONFIG persistence: if a fresh U-Boot flash leaves /overlay on
+              tmpfs, boot the initramfs .itb once and run
+              `be6500-overlay-prepare check` (then `apply` after copying the
+              GPT backup off the device) to create/format the be6500_overlay
+              partition before flashing the persistent image. Watch
+              `logread | grep be6500-overlay` at boot for the overlay state.
 
             WLAN status:
             - IPQ5332 + QCN9274 ath12k firmware (ath12k-firmware-*-ddwrt) and
